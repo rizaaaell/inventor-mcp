@@ -1,6 +1,6 @@
 ---
 name: inventor-drawing
-description: Make 2D engineering drawings (.idw) of Inventor parts and assemblies through the inventor-mcp server - views, sections, details, centerlines, dimensions, hole and chamfer notes, tolerances, GD&T, datums, surface finish, title block, parts list, balloons, exploded views, PDF export. Use whenever the user asks for a drawing, gambar teknik, gamtek, drawing kerja, technical drawing, section view, potongan, parts list, balon, BOM on a drawing, or a PDF of a part or assembly, and whenever the mcp__inventor__ drawing tools (create_drawing, add_base_view, add_dimension, list_views, ...) are involved.
+description: Make 2D engineering drawings (.idw) of Inventor parts and assemblies through the inventor-mcp server - views, sections, details, centerlines, dimensions, hole and chamfer notes, tolerances, GD&T, datums, surface finish, title block, parts list, balloons, exploded views, PDF export. Use whenever the user asks for a drawing, gambar teknik, gamtek, drawing kerja, technical drawing, gambar komposit, composite or layup drawing, section view, potongan, parts list, balon, BOM on a drawing, or a PDF of a part or assembly, and whenever the mcp__inventor__ drawing tools (create_drawing, add_base_view, add_dimension, list_views, ...) are involved.
 ---
 
 # Inventor drawings through MCP
@@ -173,6 +173,57 @@ standard (Content Center) parts get no drawing. An assembly or weldment drawing 
 controls that only exist after joining (e.g. runout of a welded flange face to the shaft
 axis) with datums on the assembly view.
 
+### Composite and freeform parts
+
+A laminate is defined by its layup as much as by its shape. The drawing must stand on its
+own: the reader often has no CAD, so never write "per 3D model". Ask who reads it. For a
+cost report the drawing has to confirm what the report claims (raw material, plies, size,
+holes, inserts), so keep it simple.
+
+1. **Layup table** ("Materials": Ply No., Material, Specification) with every ply in order,
+   core and inserts included, and the fibre orientation (0/90, ±45). State which side ply 1
+   is on. Ask the user for the layup; leave "TBD" rather than guess. It must match the
+   cost report line by line.
+2. **Layer detail** when there is more than one ply, a core, an insert or a local
+   reinforcement: a section, then a detail of it with each layer hatched differently and
+   leaders to the table and inserts. Choose a scale that shows the true thickness
+   (20:1 makes a 0,3 mm ply 6 mm) instead of drawing plies thicker than they are; if they
+   must be exaggerated, the label says NTS, not a scale. One ply needs only the table.
+3. **Check the thickness.** Cured ply thickness in mm is about gsm / (1000 x fibre density
+   in g/cm3 x fibre volume fraction). A 220 gsm carbon ply (1,8; 0,4 for hand layup) is
+   about 0,3 mm, resin included. A 3 mm CAD shell is then not one ply: ask, and mark
+   the thickness (REF) until it is settled.
+4. **Shape.** A standard section is defined by name plus chord, span and angle of attack
+   ("EPPLER 423 AIRFOIL"). A free contour gets overall sizes, the sizes of every trim edge
+   and end, and one or more sections. **No coordinate tables of contour points**: a
+   version with 391 points was correct, but its readers could not use it. Offer one only
+   when the part must be made from the drawing alone.
+5. **Surface area** in a note ("OUTER SURFACE AREA 0,54 m²"): it lets the reader check the
+   cloth and resin quantities. Read it from the outer face, `face.Evaluator.Area` (cm²).
+6. **Datums and tolerances.** Use a flat end face, trim edge or mounting hole when there is
+   one. A datum target (divided circle: area size above, letter and number such as A1
+   below) is for a curved part that is really supported there when measured; three small
+   areas are stable, one large one is not. Its area lies on the part and its position is
+   dimensioned. The contour gets profile of a **surface** (⌓), not of a line (⌒).
+7. Every hole has a size **and** a location. A cut that is open at the edge is a NOTCH, not
+   THRU.
+
+Freeform geometry breaks some drawing tools:
+
+- Visible work surfaces in the part are drawn in every view and corrupt outline, sections
+  and extents. In each view: `view.SetIncludeStatus(work_surface, False)` with
+  `execute_python`. Do not change the visibility in the user's model.
+- **`add_dimension` between ends of spline edges can return a wrong value without a
+  warning** (396,94 for an edge of 491,2). Compare every overall size with model
+  coordinates. Reliable way: in a sketch on the view draw a 1 mm line at each point
+  (`view.ModelToSheetSpace`, then `sketch.SheetToSketchSpace`) and dimension between the
+  two lines with `GeneralDimensions.AddLinear`. Check that `Attached` is True.
+- Holes in freeform faces are splines too: no automatic centre mark or diameter. Draw the
+  centre cross in the view sketch and state the size with `add_note`.
+- `sectionView.SectionDepth = 0.1` (cm) shows only the cut, without the curved part behind.
+- A part modelled in another orientation: `AddBaseView` with view orientation 10763
+  (arbitrary) and the camera of an existing view.
+
 ### Title block
 
 `set_title_block('{"TITLE": "...", "PART NUMBER": "...", "ENGINEER": "...",
@@ -199,7 +250,8 @@ the file name until set). Fill them before drawing:
    each size appears once, outside the part; datums A (and B) shown; every mating
    diameter has a fit; hole patterns have position to the datums; mating or running faces
    have flatness, perpendicularity or runout; Ra on fits and in the SURFACE FINISH field;
-   title block complete (MATERIAL stated, PART NUMBER, TITLE).
+   title block complete (MATERIAL stated, PART NUMBER, TITLE). A composite part follows
+   "Composite and freeform parts" instead of the fit and Ra items.
 1. `list_views()` must report `"problems": []` (views outside the border, overlaps,
    texts on texts, texts outside the border).
 2. `export_sheet_png(path)` and **open the PNG with Read**. Look for dimensions inside

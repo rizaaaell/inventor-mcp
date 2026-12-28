@@ -56,9 +56,34 @@ in `docs/inventor-api-notes.md` and `docs/inventor-2027-notes.md`.
      }
    }
    ```
-4. Start Inventor yourself and let it finish loading, then ask the assistant to connect.
-   `connect` can start Inventor, but a freshly started instance may wait on a startup
-   dialog.
+4. **Install the skills.** Cloning does not do this, and nothing reports it when it is
+   missing: the tools run, but Claude does not know the drawing rules (datums, complete
+   dimensions, layout checks) and the drawings come out worse. In PowerShell, from the
+   repository folder (this overwrites older copies of the same skills):
+   ```powershell
+   New-Item -ItemType Directory -Force "$env:USERPROFILE\.claude\skills" | Out-Null
+   Copy-Item -Recurse -Force .\skills\* "$env:USERPROFILE\.claude\skills\"
+   ```
+5. Start Inventor yourself and let it finish loading, then open Claude Code in the
+   repository folder and ask it to connect. `connect` can start Inventor, but a freshly
+   started instance may wait on a startup dialog.
+
+### Check the installation
+
+- Claude lists the `inventor` tools, and `connect` answers with the Inventor version.
+- `inventor-drawing` is in Claude's skill list.
+- Arjuna team: `references/templates/2027/` holds `.idw` files.
+
+### Update
+
+```powershell
+git pull
+git submodule update --init
+pip install -e .
+```
+
+Leave out the submodule line without access to the private repository. Then repeat step 4,
+because the installed skills are copies, and restart Claude Code.
 
 **Dialogs block automation.** Any modal Inventor dialog (template migration, errors)
 stops every COM call until someone clicks it. The tools avoid the known ones (the Style
@@ -68,7 +93,7 @@ Do not use `win32com.client.gencache.EnsureDispatch` against the same Python ins
 `gen_py` cache breaks `GetActiveObject`. Read `RxInventor.tlb` with
 `pythoncom.LoadTypeLib` instead (see the modeling skill).
 
-## Tools (84)
+## Tools (88)
 
 All lengths in mm, angles in degrees.
 
@@ -113,7 +138,8 @@ assemblies, design view, turned iso camera, sheet metal flat pattern), `add_proj
 `add_dimension` (linear, diameter, radius, PCD, angle, multi-line hole notes), `list_dimensions`,
 `delete_dimension`, `move_dimension`, `set_tolerance` (symmetric, deviation, limits, ISO
 fits, basic), `add_hole_note`, `add_chamfer_note`, `add_bend_notes`, `add_gdt` (MMC/LMC), `add_datum`,
-`add_surface_finish`, `list_notes`, `delete_note`, `move_view`, `delete_view`,
+`add_surface_finish`, `add_note`, `list_notes`, `delete_note`, `move_view`, `move_view_label`,
+`delete_view`, `add_sheet`, `activate_sheet`,
 `set_component_visibility`,
 `set_title_block` (MATERIAL always stated), `add_parts_list`, `add_balloons`, `list_views`
 (layout checker), `export_sheet_png`, `export_pdf`.
@@ -139,10 +165,8 @@ workflow and the API traps:
 - **inventor-weld**: weldments, cosmetic welds, welding symbols, assembled weld drawings.
 - **inventor-din-parts**: parametric DIN/ISO nuts, bolts, washers and flanges built as parts.
 
-Install by copying them into your skills directory:
-```
-cp -r skills/* ~/.claude/skills/
-```
+They only work once copied into your skills directory: see step 4 of
+[Installation](#installation).
 
 ## Tests
 
