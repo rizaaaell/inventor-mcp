@@ -2,6 +2,7 @@
 
 import contextlib
 import json
+import math
 import os
 import re
 import win32com.client
@@ -1840,8 +1841,10 @@ class InventorConnection:
                 boxes.append((f"detail fence label {v.Name}", (x - fence_half, y + r, x + fence_half, y + r + 9)))
             except Exception:
                 pass
-        for label, collection in (("feature control frame", sheet.FeatureControlFrames),
-                                  ("symbol", sheet.SketchedSymbols),
+        frames = sheet.FeatureControlFrames
+        for i in range(1, frames.Count + 1):
+            boxes.append((f"feature control frame {i}", self._frame_rect(frames.Item(i))))
+        for label, collection in (("symbol", sheet.SketchedSymbols),
                                   ("surface finish", sheet.SurfaceTextureSymbols),
                                   ("parts list", sheet.PartsLists)):
             for i in range(1, collection.Count + 1):
@@ -2743,16 +2746,66 @@ class InventorConnection:
     def _where(miss) -> str:
         return "at a free point" if miss is None else f"on a curve within {miss:.1f} mm"
 
+    @staticmethod
+    def _leader_nodes(item) -> list:
+        """Sheet mm points of an annotation's leader, text end first; [] without one."""
+        try:
+            nodes = item.Leader.AllNodes
+            return [(nodes.Item(k).Position.X * 10, nodes.Item(k).Position.Y * 10)
+                    for k in range(1, nodes.Count + 1)]
+        except Exception:
+            return []
+
+    def _frame_rect(self, frame):
+        """Estimated box (sheet mm) of a feature control frame, which has no RangeBox: 7 mm
+        rows and cells sized from 3.5 mm text. Position is the middle of the top edge, or,
+        with a leader, the middle of the side the leader leaves from."""
+        rows = [r for r in frame.FeatureControlFrameRows]
+        width = max(7 + 2.2 * len(r.Tolerance) + 2 +
+                    4 * sum(1 for d in (r.DatumOne, r.DatumTwo, r.DatumThree) if d) for r in rows)
+        height = 7 * len(rows)
+        x, y = frame.Position.X * 10, frame.Position.Y * 10
+        nodes = self._leader_nodes(frame)
+        if not nodes:
+            return (x - width / 2, y - height, x + width / 2, y)
+        if nodes[-1][0] >= x:
+            return (x - width, y - height / 2, x, y + height / 2)
+        return (x, y - height / 2, x + width, y + height / 2)
+
     def _dimension_text_rect(self, sheet, index: int):
         dims = sheet.DrawingDimensions.GeneralDimensions
         if not 1 <= index <= dims.Count:
             raise ValueError(f"Dimension index {index} out of range 1..{dims.Count}")
         return dims.Item(index), self._rect(dims.Item(index).Text)
 
+    def _size_text_rect(self, sheet, dimension: int, note: int):
+        """(description, box) of the size text a datum or frame attaches to: a dimension by
+        its list_dimensions index or a note by its list_notes index."""
+        if dimension and note:
+            raise ValueError("Give dimension or note, not both")
+        if dimension:
+            return f"dimension {dimension}", self._dimension_text_rect(sheet, dimension)[1]
+        notes = self._notes(sheet)
+        if not 1 <= note <= len(notes):
+            raise ValueError(f"No note {note}; list_notes shows {len(notes)}")
+        kind, item = notes[note - 1]
+        return f"{kind} note {note}", self._rect(item.Text if kind == "hole" else item)
+
+    def _frame_under(self, sheet, r):
+        """Box of the feature control frame directly under the text box r, or None."""
+        frames = sheet.FeatureControlFrames
+        for i in range(1, frames.Count + 1):
+            if self._leader_nodes(frames.Item(i)):
+                continue
+            f = self._frame_rect(frames.Item(i))
+            if f[0] < r[2] and r[0] < f[2] and -1 <= r[1] - f[3] <= 4:
+                return f
+        return None
+
     def add_gdt(self, view: str, x: float, y: float, text_x: float, text_y: float,
                 characteristic: str, tolerance: float, datums: str = "",
                 diameter_zone: bool = False, attach: bool = True, leader: bool = True,
-                dimension: int = 0, modifier: str = "") -> str:
+                dimension: int = 0, modifier: str = "", note: int = 0) -> str:
         """Feature control frame with a leader to the curve nearest (x, y).
         datums: comma-separated datum letters in order of precedence, e.g. "A,B";
         "B(M)" or "B(L)" puts the datum at maximum or least material condition.
@@ -2760,15 +2813,17 @@ class InventorConnection:
         leader False places the bare frame at (text_x, text_y), e.g. under a hole note.
         dimension: index from list_dimensions; the frame goes directly under that
         dimension's text without a leader (x, y, text_x, text_y are then ignored), the
-        ISO way to tie a tolerance to a size feature such as a hole pattern."""
+        ISO way to tie a tolerance to a size feature such as a hole pattern.
+        note: the same under a note, by its list_notes index (a hole whose size is a note)."""
         doc = self.active_drawing()
         sheet = doc.ActiveSheet
         v = self._view(view)
         code = self._GDT.get(characteristic.lower())
         if code is None:
             raise ValueError(f"Unknown characteristic {characteristic}. Use {', '.join(self._GDT)}.")
-        if dimension:
-            dim, r = self._dimension_text_rect(sheet, dimension)
+        under = ""
+        if dimension or note:
+            under, r = self._size_text_rect(sheet, dimension, note)
             # The frame's position is the middle of its top edge.
             points = self.app.TransientObjects.CreateObjectCollection()
             points.Add(self._tg().CreatePoint2d((r[0] + r[2]) / 20, (r[1] - 1.5) / 10))
@@ -2784,7 +2839,7 @@ class InventorConnection:
         rows.Add(code, value, "", *letters)
         sheet.FeatureControlFrames.Add(points, rows)
         frame = " | ".join([characteristic, value] + [d for d in letters if d])
-        where = f"under dimension {dimension}" if dimension else (
+        where = f"under {under}" if under else (
             "no leader" if not leader else f"leader {self._where(miss)}")
         return f"Feature control frame [{frame}] in {v.Name} ({where})"
 
@@ -2831,24 +2886,33 @@ class InventorConnection:
         return definition
 
     def add_datum(self, view: str, x: float, y: float, label: str,
-                  text_x: float, text_y: float, attach: bool = True, dimension: int = 0) -> str:
+                  text_x: float, text_y: float, attach: bool = True, dimension: int = 0,
+                  note: int = 0) -> str:
         """Datum identifier: letter in a box at (text_x, text_y), filled triangle on the
         curve nearest (x, y), or exactly at (x, y) with attach False (e.g. on the extension
         line of a diameter, which makes the axis the datum). Model mm from the view center.
         dimension: index from list_dimensions; the triangle sits on that size dimension's
         text shoulder near the leader, box below it, so the feature's axis is the datum
-        (x, y, text_x, text_y are then ignored)."""
+        (x, y, text_x, text_y are then ignored). note: the same for a size given as a note,
+        by its list_notes index. A feature control frame already under that text carries the
+        triangle instead, so size, tolerance and datum read as one block."""
         doc = self.active_drawing()
         sheet = doc.ActiveSheet
         v = self._view(view)
-        if dimension:
-            dim, r = self._dimension_text_rect(sheet, dimension)
+        on = ""
+        if dimension or note:
+            on, r = self._size_text_rect(sheet, dimension, note)
+            frame = self._frame_under(sheet, r)
+            if frame is not None:
+                on, r = f"frame under {on}", frame
             # Drawn like Inventor's own datum identifier, which the API cannot create:
             # triangle on the shoulder 4 mm in from the end the leader joins, a drop of
             # 9 mm, then across to the box.
             inner_right = (r[0] + r[2]) / 2 < v.Center.X * 10
             foot = r[2] - 4 if inner_right else r[0] + 4
             box = foot + (8 if inner_right else -8)
+            if note:  # keep clear of the extension lines between the part and the note
+                box = foot - (8 if inner_right else -8)
             tg = self._tg()
             points = self.app.TransientObjects.CreateObjectCollection()
             points.Add(tg.CreatePoint2d(box / 10, (r[1] - 9) / 10))
@@ -2860,7 +2924,8 @@ class InventorConnection:
         prompts = win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_BSTR, [label])
         symbol = sheet.SketchedSymbols.AddWithLeader(self._datum_definition(doc), points, 0.0, 1.0, prompts)
         symbol.Leader.ArrowheadType = 71955  # kDatum60FilledArrowheadType
-        where = f"on the shoulder of dimension {dimension}" if dimension else self._where(miss)
+        where = f"on the {on}" if note or on.startswith("frame") else (
+            f"on the shoulder of {on}" if on else self._where(miss))
         return f"Datum {label} in {v.Name} (triangle {where})"
 
     def add_surface_finish(self, view: str, x: float, y: float, text_x: float, text_y: float,
@@ -3023,22 +3088,515 @@ class InventorConnection:
                                        "note": "save_document on the drawing saves the model too"}
         return json.dumps(result, ensure_ascii=False)
 
-    def list_views(self) -> dict:
+    # ---------- Drawing audit ----------
+
+    @staticmethod
+    def _line_mm(line):
+        """((x1, y1), (x2, y2)) in sheet mm of a 2D segment, or None."""
+        try:
+            a, b = line.StartPoint, line.EndPoint
+            return (a.X * 10, a.Y * 10), (b.X * 10, b.Y * 10)
+        except Exception:
+            return None
+
+    def _linear_dimensions(self, sheet) -> list[dict]:
+        """Horizontal and vertical dimensions with their lines in sheet mm. axis "h" measures
+        along x (its line is horizontal), "v" along y."""
+        out = []
+        dims = sheet.DrawingDimensions.GeneralDimensions
+        for i in range(1, dims.Count + 1):
+            d = dims.Item(i)
+            if d.Type != 117474560:  # kLinearGeneralDimensionObject
+                continue
+            line = self._line_mm(d.DimensionLine)
+            ext = []
+            for name in ("ExtensionLineOne", "ExtensionLineTwo"):
+                try:
+                    e = self._line_mm(getattr(d, name))
+                except Exception:
+                    e = None
+                if e:
+                    ext.append(e)
+            if line is None:
+                continue
+            (ax, ay), (bx, by) = line
+            if abs(ay - by) < 0.05:
+                axis, at, span = "h", ay, sorted((ax, bx))
+            elif abs(ax - bx) < 0.05:
+                axis, at, span = "v", ax, sorted((ay, by))
+            else:
+                continue
+            out.append({"index": i, "dim": d, "text": d.Text.Text, "axis": axis, "at": at,
+                        "span": span, "ext": ext, "line": line, "rect": self._rect(d.Text),
+                        "value": abs(d.ModelValue) * 10,
+                        "view": self._tagged_view(d) or self._dimension_view(d)})
+        return out
+
+    def _view_polylines(self, view) -> list[dict]:
+        """Model curves of a view as sheet mm polylines. Lines of sketches drawn on the view
+        (section lines, helper marks) are left out: they are not part geometry."""
+        out = []
+        curves = view.DrawingCurves
+        for i in range(1, curves.Count + 1):
+            curve = curves.Item(i)
+            silhouette = False
+            try:
+                source = curve.ModelGeometry.Type
+                if source == 83896064:  # kSketchLineObject
+                    continue
+                silhouette = source == 67119408  # kFaceObject
+            except Exception:
+                pass
+            try:
+                kind, segments = curve.CurveType, curve.Segments
+                count = segments.Count
+            except Exception:
+                continue
+            for j in range(1, count + 1):
+                try:
+                    g = segments.Item(j).Geometry
+                except Exception:
+                    continue
+                if kind == 5123:
+                    line = self._line_mm(g)
+                    pts = list(line) if line else []
+                else:
+                    pts = [(x * 10, y * 10) for x, y in self._sample_curve(g, 16)]
+                if len(pts) < 2:
+                    continue
+                # Freeform faces leave silhouette stubs that stick out past the real edge.
+                if silhouette and sum(math.dist(a, b) for a, b in zip(pts, pts[1:])) < 1:
+                    continue
+                item = {"kind": kind, "pts": pts}
+                if kind == 5124:
+                    try:
+                        item["circle"] = (g.Center.X * 10, g.Center.Y * 10, g.Radius * 10)
+                    except Exception:
+                        pass
+                out.append(item)
+        return out
+
+    @staticmethod
+    def _bounds(polylines):
+        xs = [p[0] for c in polylines for p in c["pts"]]
+        ys = [p[1] for c in polylines for p in c["pts"]]
+        return (min(xs), min(ys), max(xs), max(ys)) if xs else None
+
+    def _openings(self, view, polylines) -> list[dict]:
+        """Closed round curves of a view: circles, and closed splines (a hole through a
+        freeform face), with size in model mm and centre in sheet mm. One per centre and size."""
+        found = []
+        for c in polylines:
+            if "circle" in c:
+                x, y, r = c["circle"]
+                size = 2 * r / view.Scale
+            elif c["kind"] == 5128 and math.dist(c["pts"][0], c["pts"][-1]) < 0.02:
+                b = self._bounds([c])
+                w, h = b[2] - b[0], b[3] - b[1]
+                if min(w, h) < 0.05 or abs(w - h) > 0.05 * max(w, h):
+                    continue
+                x, y, size = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2, max(w, h) / view.Scale
+            else:
+                continue
+            # A hole seen at a slant on a curved face measures a little under its size.
+            tol = 0.004 * size if "circle" in c else 0.02 * size
+            if not any(math.dist((x, y), f["at"]) < 0.1 and abs(size - f["size"]) < 0.02 * size + 0.05
+                       for f in found):
+                found.append({"at": (x, y), "size": size, "radius": size * view.Scale / 2, "tol": max(0.1, tol)})
+        return found
+
+    @staticmethod
+    def _is_orthographic(view) -> bool:
+        """Base or projected view looking along a model axis."""
+        try:
+            if view.ViewType not in (10501, 10504):
+                return False
+            eye, target = view.Camera.Eye, view.Camera.Target
+            d = [eye.X - target.X, eye.Y - target.Y, eye.Z - target.Z]
+            return max(abs(n) for n in d) > 0.9999 * sum(n * n for n in d) ** 0.5
+        except Exception:
+            return False
+
+    @staticmethod
+    def _crosses(rect, a, b) -> bool:
+        """Does segment a-b pass through rect?"""
+        t0, t1 = 0.0, 1.0
+        for k in (0, 1):
+            lo, hi, d = rect[k], rect[k + 2], b[k] - a[k]
+            if abs(d) < 1e-9:
+                if not lo < a[k] < hi:
+                    return False
+                continue
+            u, v = sorted(((lo - a[k]) / d, (hi - a[k]) / d))
+            t0, t1 = max(t0, u), min(t1, v)
+        return t1 - t0 > 1e-6
+
+    def _enclosed(self, polylines, x: float, y: float) -> bool:
+        """Does part geometry lie left, right, above and below of the point? True inside the
+        part, False in an open recess of its outline."""
+        far = 1e4
+        rays = [(x - far, y), (x + far, y), (x, y - far), (x, y + far)]
+
+        def hit(end):
+            for c in polylines:
+                for a, b in zip(c["pts"], c["pts"][1:]):
+                    k = 1 if end[1] == y else 0  # coordinate that is constant along the ray
+                    here = (x, y)[k]
+                    if (a[k] <= here) == (b[k] <= here):
+                        continue
+                    at = a[1 - k] + (b[1 - k] - a[1 - k]) * (here - a[k]) / (b[k] - a[k])
+                    if (at - (x, y)[1 - k]) * (end[1 - k] - (x, y)[1 - k]) > 0:
+                        return True
+            return False
+        return all(hit(end) for end in rays)
+
+    @staticmethod
+    def _printed_sizes(texts) -> list[tuple]:
+        """(count, value) of every number in the texts: "2 x Ø18 THRU" -> (2, 18.0)."""
+        out = []
+        for text in texts:
+            for m in re.finditer(r"(?:(\d+)\s*[xX×]\s*)?([ØøR]?)\s*(\d+(?:[.,]\d+)?)", text):
+                value = float(m.group(3).replace(",", "."))
+                out.append((int(m.group(1) or 1), value * (2 if m.group(2) == "R" else 1)))
+        return out
+
+    def audit_drawing(self) -> dict:
+        """Check every sheet of the active drawing against the order a reader needs:
+        1 overall sizes, 2 cost data (material, title block, hole sizes and counts),
+        3 legibility, 4 datums and tolerances. Returns findings sorted by that order."""
+        doc = self.active_drawing()
+        back = doc.ActiveSheet
+        findings, data = [], []
+        try:
+            for i in range(1, doc.Sheets.Count + 1):
+                doc.Sheets.Item(i).Activate()
+                data.append(self._audit_sheet(doc.Sheets.Item(i), findings))
+        finally:
+            back.Activate()
+        texts = [t for d in data for t in d["texts"]]
+        sizes = self._printed_sizes(texts) + [(1, v) for d in data for v in d["values"]]
+
+        def add(level, severity, sheet, what, fix):
+            findings.append({"level": level, "severity": severity, "sheet": sheet, "what": what, "fix": fix})
+
+        extents = []
+        for d in data:
+            for name, axis, size in d["extents"]:
+                if not any(abs(size - e[2]) <= max(0.5, 0.003 * size) for e in extents):
+                    extents.append((d["sheet"], f"{name} ({axis})", size))
+        for sheet, where, size in extents:
+            if not any(abs(v - size) <= max(0.5, 0.003 * size) for _, v in sizes):
+                add("1 overall", "error", sheet, f"overall size {size:.1f} of {where} is not dimensioned",
+                    "add the overall dimension, outermost on that side")
+        if not extents:
+            add("1 overall", "warning", data[0]["sheet"], "no orthographic view to take overall sizes from",
+                "check overall sizes by eye")
+
+        groups = {}
+        for d in data:
+            for view, size, count, tol in d["openings"]:
+                key = next((k for k in groups if abs(k - size) <= tol), size)
+                if count > groups.get(key, (0,))[0]:
+                    groups[key] = (count, d["sheet"], view, tol)
+        for size, (count, sheet, view, tol) in sorted(groups.items()):
+            printed = [n for n, v in sizes if abs(v - size) <= tol]
+            if not printed:
+                add("2 cost data", "error", sheet, f"{count} round opening(s) or edge(s) Ø{size:.2f} in {view} have no size",
+                    f'hole note "{count} x Ø..." on one of them')
+            elif count > 1 and max(max(printed), len(printed)) < count:
+                add("2 cost data", "warning", sheet, f"{view} shows {count} x Ø{size:.2f}, the text counts {max(printed)}",
+                    f'write "{count} x" before the size, or check that some are not holes')
+
+        letters = {n for d in data for n in d["datums"]}
+        for d in data:
+            for frame, used in d["frames"]:
+                missing = [n for n in used if n not in letters]
+                if missing:
+                    add("4 GD&T", "error", d["sheet"], f"frame {frame} refers to datum {', '.join(missing)}, not on the drawing",
+                        "add the datum or correct the frame")
+        used = {n for d in data for _, names in d["frames"] for n in names}
+        for n in sorted(letters - used):
+            add("4 GD&T", "warning", data[0]["sheet"], f"datum {n} is not used by any frame", "remove it or refer to it")
+        for d in data:
+            for n in sorted(letters & d["view_letters"]):
+                add("4 GD&T", "warning", d["sheet"], f"letter {n} is both a datum and a section or detail", "rename the view")
+
+        order = {"error": 0, "warning": 1}
+        findings.sort(key=lambda f: (f["level"], order[f["severity"]]))
+        errors = sum(f["severity"] == "error" for f in findings)
+        return {
+            "verdict": "REWORK" if errors else ("CHECK WARNINGS" if findings else "CLEAN"),
+            "errors": errors, "warnings": len(findings) - errors, "findings": findings,
+            "human_check": [
+                "values, material and counts agree with the cost report",
+                "every cost feature (holes, bends, welds, inserts, finish) is on the drawing",
+                "tolerances and datums make sense for how the part is mounted",
+            ],
+        }
+
+    def _audit_sheet(self, sheet, findings) -> dict:
+        def add(level, severity, what, fix):
+            findings.append({"level": level, "severity": severity, "sheet": sheet.Name, "what": what, "fix": fix})
+
+        views = [sheet.DrawingViews.Item(i) for i in range(1, sheet.DrawingViews.Count + 1)]
+        curves = {v.Name: self._view_polylines(v) for v in views}
+        dims = self._linear_dimensions(sheet)
+        general = sheet.DrawingDimensions.GeneralDimensions
+        all_dims = [general.Item(i) for i in range(1, general.Count + 1)]
+        notes = self._notes(sheet)
+        note_texts = [(n.Text.Text if kind == "hole" else n.Text) for kind, n in notes]
+        result = {"sheet": sheet.Name, "extents": [], "openings": [], "datums": [], "frames": [],
+                  "texts": [d.Text.Text for d in all_dims] + note_texts,
+                  "values": [e["value"] for e in dims], "view_letters": set()}
+
+        holes = []
+        for v in views:
+            if v.ViewType in (10502, 10503):
+                result["view_letters"].add(v.Name)
+            found = self._openings(v, curves[v.Name])
+            holes += found
+            if not self._is_orthographic(v):
+                continue
+            b = self._bounds(curves[v.Name])
+            if b:
+                result["extents"] += [(v.Name, "horizontal", (b[2] - b[0]) / v.Scale),
+                                      (v.Name, "vertical", (b[3] - b[1]) / v.Scale)]
+            tally = []
+            for h in found:
+                same = next((t for t in tally if abs(t[0] - h["size"]) <= h["tol"]), None)
+                if same:
+                    same[1] += 1
+                else:
+                    tally.append([h["size"], 1, h["tol"]])
+            result["openings"] += [(v.Name, *entry) for entry in tally]
+
+        # 2 cost data: title block and unfinished text
+        written = list(note_texts)
+        for i in range(1, sheet.Sketches.Count + 1):
+            try:
+                boxes = sheet.Sketches.Item(i).TextBoxes
+                written += [boxes.Item(k).Text for k in range(1, boxes.Count + 1)]
+            except Exception:
+                pass
+        if sheet.TitleBlock is not None:
+            for name, (box, _) in self._title_block_fields(sheet).items():
+                try:
+                    value = sheet.TitleBlock.GetResultText(box).strip()
+                except Exception:
+                    continue
+                written.append(value)
+                if name in ("TITLE", "PART NUMBER", "MATERIAL") and value.upper() in ("", "NONE"):
+                    add("2 cost data", "error", f"title block field {name} is empty", "set_title_block")
+                elif name in ("ENGINEER", "CREATED BY", "DESIGNER") and not value:
+                    add("2 cost data", "warning", f"title block field {name} is empty", "ask who made the drawing")
+        open_items = sum(1 for w in written if re.search(r"\b(TBD|TBC|TODO|XXX)\b", w.upper()))
+        if open_items:
+            add("2 cost data", "error", f"{open_items} text(s) still say TBD", "get the data from the user; do not guess")
+
+        # 3 legibility
+        for problem in self._layout_problems(sheet):
+            add("3 legibility", "error", problem, "move one of them")
+        for i, d in enumerate(all_dims, 1):
+            try:
+                if not d.Attached:
+                    add("3 legibility", "error", f"dimension {i} ({d.Text.Text}) is detached from the part",
+                        "delete it and place it again")
+            except Exception:
+                pass
+        self._audit_work_surfaces(views, add)
+        names = {e["index"]: f"dimension {e['index']} ({e['text']})" for e in dims}
+        texts = [(f"dimension {i} ({d.Text.Text})", self._rect(d.Text), i) for i, d in enumerate(all_dims, 1)]
+        texts += [(f"note {i} ({text.splitlines()[0][:30] if text else ''})",
+                   self._rect(n.Text if kind == "hole" else n), None)
+                  for i, ((kind, n), text) in enumerate(zip(notes, note_texts), 1)]
+        frames = sheet.FeatureControlFrames
+        marks = [(f"feature control frame {i}", self._frame_rect(frames.Item(i)), None)
+                 for i in range(1, frames.Count + 1)]
+        for i in range(1, sheet.SketchedSymbols.Count + 1):
+            symbol = sheet.SketchedSymbols.Item(i)
+            if symbol.Name == self._DATUM_SYMBOL:  # its RangeBox takes in the leader
+                x, y = symbol.Position.X * 10, symbol.Position.Y * 10
+                marks.append((f"datum symbol {i}", (x - 3.5, y - 3.5, x + 3.5, y + 3.5), None))
+        for name, r, index in texts + marks:
+            inner = (r[0] + 0.8, r[1] + 0.8, r[2] - 0.8, r[3] - 0.8)
+            on_part = [v for v, c in curves.items()
+                       if any(self._crosses(inner, a, b) for p in c for a, b in zip(p["pts"], p["pts"][1:]))]
+            if on_part:
+                add("3 legibility", "error", f"{name} is written across the part outline in {', '.join(on_part)}",
+                    "move the text into free space")
+            else:
+                x, y = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
+                within = [v for v, c in curves.items() if self._enclosed(c, x, y)]
+                if within:
+                    add("3 legibility", "warning", f"{name} stands inside the part in {', '.join(within)}",
+                        "put it outside the outline; a leader may cross the outline")
+            hits = [names[e["index"]] for e in dims if e["index"] != index
+                    and any(self._crosses(inner, a, b) for a, b in e["ext"] + [e["line"]])]
+            if hits:
+                add("3 legibility", "warning", f"{name} is crossed by the lines of {', '.join(hits)}",
+                    "tidy_dimensions, or move the text")
+        for axis in ("h", "v"):
+            row = sorted((e for e in dims if e["axis"] == axis), key=lambda e: e["at"])
+            for i, e in enumerate(row):
+                for o in row[i + 1:]:
+                    gap = o["at"] - e["at"]
+                    if gap >= 6.5:
+                        break
+                    if min(e["span"][1], o["span"][1]) - max(e["span"][0], o["span"][0]) > 0.5:
+                        add("3 legibility", "warning",
+                            f"{names[e['index']]} and {names[o['index']]} run {gap:.1f} mm apart",
+                            "tidy_dimensions (8 mm between dimension lines)")
+            self._audit_crowding(axis, [e for e in dims if e["axis"] == axis], names, add)
+            for i, e in enumerate(row):
+                for o in row[i + 1:]:
+                    if (abs(e["value"] - o["value"]) < 0.01 and e["view"] == o["view"]
+                            and abs(e["span"][0] - o["span"][0]) < 0.05 and abs(e["span"][1] - o["span"][1]) < 0.05):
+                        add("3 legibility", "warning", f"{names[e['index']]} repeats {names[o['index']]}",
+                            "each size appears once")
+
+        # 4 datums and frames
+        def at_hole(point):
+            return next((h for h in holes if abs(math.dist(point, h["at"]) - h["radius"]) < 0.6), None)
+        for i in range(1, sheet.SketchedSymbols.Count + 1):
+            symbol = sheet.SketchedSymbols.Item(i)
+            if symbol.Name != self._DATUM_SYMBOL:
+                continue
+            letter = symbol.GetResultText(symbol.Definition.Sketch.TextBoxes.Item(1)).strip()
+            result["datums"].append(letter)
+            nodes = self._leader_nodes(symbol)
+            hole = at_hole(nodes[-1]) if nodes else None
+            if hole:
+                add("4 GD&T", "error", f"datum {letter} sits on the edge of the Ø{hole['size']:.1f} hole",
+                    "delete it; add_datum with dimension= or note= of the hole size")
+        for i in range(1, frames.Count + 1):
+            frame = frames.Item(i)
+            row = frame.FeatureControlFrameRows.Item(1)
+            result["frames"].append((i, [n.strip("ⓂⓁ") for n in (row.DatumOne, row.DatumTwo, row.DatumThree) if n]))
+            nodes = self._leader_nodes(frame)
+            if nodes:
+                if row.GeometricCharacteristic == 256 and at_hole(nodes[-1]):
+                    add("4 GD&T", "warning", f"position frame {i} points at a hole edge",
+                        "put it under the hole size: add_gdt with dimension= or note=")
+                continue
+            r = self._frame_rect(frame)
+            if not any(r[0] < box[2] and box[0] < r[2] and -1 <= box[1] - r[3] <= 4 for _, box, _ in texts):
+                add("4 GD&T", "error", f"frame {i} ({row.Tolerance}) floats: no size directly above it, no leader",
+                    "add_gdt with dimension= or note= of the size it controls")
+        return result
+
+    def _audit_work_surfaces(self, views, add) -> None:
+        """Visible work surfaces of a part are drawn as if they were part geometry."""
+        shown = {}
+        for v in views:
+            try:
+                surfaces = v.ReferencedDocumentDescriptor.ReferencedDocument.ComponentDefinition.WorkSurfaces
+                for k in range(1, surfaces.Count + 1):
+                    if surfaces.Item(k).Visible and v.GetIncludeStatus(surfaces.Item(k)):
+                        shown.setdefault(k, []).append(v.Name)
+            except Exception:
+                continue
+        for k, names in shown.items():
+            add("3 legibility", "error", f"work surface {k} of the model is drawn in {', '.join(names)}",
+                "view.SetIncludeStatus(work_surface, False) in each view")
+
+    @staticmethod
+    def _audit_crowding(axis, dims, names, add) -> None:
+        """Extension lines of different dimensions side by side, too close to follow."""
+        across = 0 if axis == "h" else 1
+        lines = []
+        for e in dims:
+            for a, b in e["ext"]:
+                lo, hi = sorted((a[1 - across], b[1 - across]))
+                lines.append((a[across], lo, hi, e["index"]))
+        lines.sort()
+        cluster = []
+
+        def close():
+            who = sorted({n for line in cluster for n in [line[3]]})
+            places = sorted({round(line[0], 1) for line in cluster})
+            if len(places) > 1 and len(who) > 1:
+                add("3 legibility", "warning",
+                    f"{len(places)} extension lines within {places[-1] - places[0]:.1f} mm: "
+                    + ", ".join(names[n] for n in who),
+                    "dimension this area in a larger scale detail view, or from another side")
+        for line in lines:
+            if cluster and (line[0] - cluster[-1][0] > 2.5 or not any(
+                    min(line[2], c[2]) - max(line[1], c[1]) > 3 for c in cluster)):
+                close()
+                cluster = []
+            cluster.append(line)
+        if cluster:
+            close()
+
+    def tidy_dimensions(self, view: str, first: float = 10, step: float = 8) -> str:
+        """Stack the horizontal and vertical dimensions of a view in even rows outside the
+        part: shortest nearest, first mm off the outline, step mm between rows, dimensions
+        that do not overlap sharing a row. Each stays on the side its line is on now; one whose
+        line runs inside the outline was put next to its feature on purpose and stays."""
         sheet = self.active_drawing().ActiveSheet
+        v = self._view(view)
+        box = self._bounds(self._view_polylines(v))
+        if box is None:
+            raise ValueError(f"View {view} shows no curves")
+        mine = [e for e in self._linear_dimensions(sheet) if e["view"] == v.Name]
+        inside = [e for e in mine if (box[1] < e["at"] < box[3] if e["axis"] == "h" else box[0] < e["at"] < box[2])]
+        mine = [e for e in mine if e not in inside]
+        cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        moved = 0
+        for axis, positive in (("h", True), ("h", False), ("v", True), ("v", False)):
+            k = 1 if axis == "h" else 0
+            side = [e for e in mine if e["axis"] == axis and (e["at"] > (cy if k else cx)) == positive]
+            rows = []
+            for e in sorted(side, key=lambda e: e["span"][1] - e["span"][0]):
+                r = e["rect"]
+                text = (r[2] - r[0]) if axis == "h" else (r[3] - r[1])
+                lo, hi = e["span"]
+                if hi - lo >= text + 0.2:
+                    middle, taken = (lo + hi) / 2, (lo, hi)
+                else:  # text beside the arrows, on the side fewer extension lines run through
+                    lines = [a[1 - k] for o in side if o is not e for a, _ in o["ext"]]
+                    above = sum(hi + 4 < n < hi + 6 + text for n in lines)
+                    below = sum(lo - 6 - text < n < lo - 4 for n in lines)
+                    if above <= below:
+                        middle, taken = hi + 5 + text / 2, (lo - 5, hi + 6 + text)
+                    else:
+                        middle, taken = lo - 5 - text / 2, (lo - 6 - text, hi + 5)
+                n = next((n for n, row in enumerate(rows)
+                          if all(taken[1] + 2 < a or b + 2 < taken[0] for a, b in row)
+                          and not any(a < hi and lo < b for later in rows[n + 1:] for a, b in later)), len(rows))
+                if n == len(rows):
+                    rows.append([])
+                rows[n].append(taken)
+                offset = first + n * step
+                target = (box[3] + offset) if k and positive else (box[1] - offset) if k else (
+                    box[2] + offset) if positive else box[0] - offset
+                for _ in range(3):  # Inventor snaps the text along the line; settle on the target
+                    now = self._linear_of(e["dim"])
+                    q = self._rect(e["dim"].Text)
+                    along = middle - ((q[0] + q[2]) / 2 if axis == "h" else (q[1] + q[3]) / 2)
+                    across = target - now
+                    if abs(along) < 0.2 and abs(across) < 0.2:
+                        break
+                    o = e["dim"].Text.Origin
+                    dx, dy = (along, across) if axis == "h" else (across, along)
+                    e["dim"].Text.Origin = self._tg().CreatePoint2d(o.X + dx / 10, o.Y + dy / 10)
+                moved += 1
+        problems = self._layout_problems(sheet)
+        kept = f", left {len(inside)} inside the outline" if inside else ""
+        return f"Tidied {moved} dimension(s) of {v.Name}{kept}; layout problems: {problems or 'none'}"
+
+    def _linear_of(self, dim) -> float:
+        """Where a horizontal (y) or vertical (x) dimension line runs, sheet mm."""
+        (ax, ay), (bx, by) = self._line_mm(dim.DimensionLine)
+        return ay if abs(ay - by) < abs(ax - bx) else ax
+
+    def _layout_problems(self, sheet) -> list[str]:
+        """Views and texts that overlap or leave the border."""
         area = self._drawing_area(sheet)
-        views, problems = [], []
-        dv = sheet.DrawingViews
-        rects = {}
-        for i in range(1, dv.Count + 1):
-            v = dv.Item(i)
-            r = self._view_rect(v)
-            rects[v.Name] = r
-            views.append({
-                "name": v.Name,
-                "scale": round(v.Scale, 4),
-                "center_mm": [round(v.Center.X * 10, 1), round(v.Center.Y * 10, 1)],
-                "box_mm": [round(n, 1) for n in r],
-            })
+        problems, rects = [], {}
+        for i in range(1, sheet.DrawingViews.Count + 1):
+            v = sheet.DrawingViews.Item(i)
+            r = rects[v.Name] = self._view_rect(v)
             if r[0] < area[0] or r[1] < area[1] or r[2] > area[2] or r[3] > area[3]:
                 problems.append(f"{v.Name} leaves the border")
         names = list(rects)
@@ -3053,6 +3611,21 @@ class InventorConnection:
         problems += [f"{a} overlaps {b}" for a, b in self._clashes(boxes)]
         problems += [f"{name} sticks out of the border" for name, r in boxes
                      if r[0] < area[0] or r[1] < area[1] or r[2] > area[2] or r[3] > area[3]]
+        return problems
+
+    def list_views(self) -> dict:
+        sheet = self.active_drawing().ActiveSheet
+        area = self._drawing_area(sheet)
+        views = []
+        for i in range(1, sheet.DrawingViews.Count + 1):
+            v = sheet.DrawingViews.Item(i)
+            views.append({
+                "name": v.Name,
+                "scale": round(v.Scale, 4),
+                "center_mm": [round(v.Center.X * 10, 1), round(v.Center.Y * 10, 1)],
+                "box_mm": [round(n, 1) for n in self._view_rect(v)],
+            })
+        problems = self._layout_problems(sheet)
         doc = sheet.Parent
         return {
             "sheet": sheet.Name,

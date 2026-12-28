@@ -95,7 +95,8 @@ each circle, in chain line.
    - A rounded corner on a curved face (torus, fillet across a revolve) shows as a spline
      and takes no `radius` dimension; the tool refuses a point more than 1,5 mm from a
      real arc. State such radii with `add_note` (with `leader_x/leader_y` for an arrow).
-4. Text positions go **outside the part**. Never dimension to a hidden line. The text
+4. Text goes **outside the part**: dimensions, radius and hole notes, frames, datums. Also when the extension lines are long; inside
+   is a last resort (see "Crowded corner" in `inventor-drawing-audit`). Never dimension to a hidden line. The text
    lands a few mm from where you ask (the dimension line snaps); check the result.
 5. Section and detail labels ("A-A ( 1 : 1 )") sit **above** their view. Keep dimensions
    on the other sides of a section, or leave a clear band above the label; the checker
@@ -133,6 +134,20 @@ ON PCD 76, EQ SP")` reads "4x Ø8 THRU / ON PCD 76, EQ SP"; it works for
    overall length and width of the blank go on that view. Label it with a note such as
    "FLAT PATTERN" if the profile has no view label. Holes in the blank are dimensioned
    there, from one edge.
+
+### Priority: overall, cost, then the rest
+
+Dimension in this order, and give up space in the reverse order:
+
+1. overall length, width and height;
+2. everything that affects cost: material and stock or layup, thickness, holes (size and
+   count), cutouts, bends, welds, inserts, threads, finish;
+3. the positions of those features;
+4. datums, GD&T, fits and surface finish.
+
+One size block per feature: the hole note, its frame directly below (`add_gdt(note=i)` or
+`dimension=i`), its datum on that frame (`add_datum(note=i)`). A hole's datum never sits on
+the hole circle, and no frame floats next to its size. `tidy_dimensions(view)` spaces the rows.
 
 ### Tolerances, datums and GD&T: required on every machined part
 
@@ -252,11 +267,11 @@ the file name until set). Fill them before drawing:
    have flatness, perpendicularity or runout; Ra on fits and in the SURFACE FINISH field;
    title block complete (MATERIAL stated, PART NUMBER, TITLE). A composite part follows
    "Composite and freeform parts" instead of the fit and Ra items.
-1. `list_views()` must report `"problems": []` (views outside the border, overlaps,
-   texts on texts, texts outside the border).
+1. `audit_drawing()` and the loop in the `inventor-drawing-audit` skill: no error left that
+   you can fix. (`list_views()` gives only the overlaps, for a quick look while placing.)
 2. `export_sheet_png(path)` and **open the PNG with Read**. Look for dimensions inside
    the part, leaders pointing at the wrong thing, crowded corners, missing centerlines.
-   The checker cannot see these.
+   The checks do not see all of these.
 3. Fix with `move_dimension`, `delete_dimension`, `move_view_label` (a section label on
    a dimension) and new placements, then check again.
 4. **One sheet not enough?** `add_sheet()` adds a sheet with the same border and title

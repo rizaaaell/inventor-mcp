@@ -93,7 +93,7 @@ Do not use `win32com.client.gencache.EnsureDispatch` against the same Python ins
 `gen_py` cache breaks `GetActiveObject`. Read `RxInventor.tlb` with
 `pythoncom.LoadTypeLib` instead (see the modeling skill).
 
-## Tools (88)
+## Tools (90)
 
 All lengths in mm, angles in degrees.
 
@@ -141,7 +141,7 @@ fits, basic), `add_hole_note`, `add_chamfer_note`, `add_bend_notes`, `add_gdt` (
 `add_surface_finish`, `add_note`, `list_notes`, `delete_note`, `move_view`, `move_view_label`,
 `delete_view`, `add_sheet`, `activate_sheet`,
 `set_component_visibility`,
-`set_title_block` (MATERIAL always stated), `add_parts_list`, `add_balloons`, `list_views`
+`set_title_block` (MATERIAL always stated), `add_parts_list`, `add_balloons`, `list_views`, `tidy_dimensions`, `audit_drawing` (overall sizes, cost data, legibility, GD&T)
 (layout checker), `export_sheet_png`, `export_pdf`.
 
 ## Drawing profiles
@@ -154,7 +154,7 @@ works on any machine: `create_drawing(profile="iso")`.
 
 ## Skills
 
-`skills/` holds five [Agent Skills](https://code.claude.com/docs/en/skills) that teach the
+`skills/` holds six [Agent Skills](https://code.claude.com/docs/en/skills) that teach the
 workflow and the API traps:
 
 - **inventor-modeling**: parts, sketches, holes, sheet metal, Inventor 2027 differences.
@@ -162,6 +162,8 @@ workflow and the API traps:
   exploded copies.
 - **inventor-drawing**: view choice, dimension strategy, annotations, layout checks,
   parts lists, balloons, exploded drawings, PDF.
+- **inventor-drawing-audit**: check a finished drawing in reading order (overall sizes, cost
+  data, legibility, GD&T), fix, check again.
 - **inventor-weld**: weldments, cosmetic welds, welding symbols, assembled weld drawings.
 - **inventor-din-parts**: parametric DIN/ISO nuts, bolts, washers and flanges built as parts.
 

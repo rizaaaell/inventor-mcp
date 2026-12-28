@@ -1155,6 +1155,88 @@ def drawing_layout():
     close_audit_files()
 
 
+def drawing_audit():
+    """audit_drawing, tidy_dimensions, datum and frame attached to a note."""
+    close_audit_files()
+    part = OUT / "audit_plate.ipt"
+    srv.create_part("audit_plate")
+    srv.create_sketch("XY")
+    srv.draw_closed_profile("[[0,0],[100,0],[100,60],[0,60]]")
+    srv.extrude(8)
+    srv.hole(x=30, y=40, diameter=10)
+    srv.hole(x=70, y=40, diameter=10)
+    srv.save_document(str(part))
+    srv.create_drawing()
+    srv.add_base_view(str(part), 150, 180, 1)  # view x = X - 50, y = Y - 30
+    srv.add_projected_view("VIEW1", 280, 180)
+
+    def whats(level=""):
+        report = json.loads(srv.audit_drawing())
+        return report, [f["what"] for f in report["findings"] if f["level"].startswith(level)]
+
+    def missing():
+        report, _ = whats()
+        overall, cost = whats("1")[1], whats("2")[1]
+        assert report["verdict"] == "REWORK", report
+        assert sorted(float(w.split()[2]) for w in overall) == [8, 60, 100], overall
+        assert any("Ø10" in w and w.startswith("2 ") for w in cost), cost
+        levels = [f["level"] for f in report["findings"]]
+        assert levels == sorted(levels), levels
+        return f"{len(overall)} overall sizes, {len(cost)} cost findings"
+    check("audit_drawing reports missing overall and hole sizes, in order", missing)
+
+    def bad_marks():
+        srv.add_datum("VIEW1", -20, 15, "B", -35, 45)
+        srv.add_gdt("VIEW1", 0, 0, 0, -10, "position", 0.2, "C", leader=False)
+        found = whats("4")[1]
+        assert any("datum B sits on the edge" in w for w in found), found
+        assert any("floats" in w for w in found) and any("datum C, not on" in w for w in found), found
+        sheet = srv.inv.active_drawing().ActiveSheet
+        sheet.SketchedSymbols.Item(1).Delete()
+        sheet.FeatureControlFrames.Item(1).Delete()
+        return "; ".join(found)
+    check("audit_drawing finds a datum on a hole and a floating frame", bad_marks)
+
+    def on_note():
+        srv.add_datum("VIEW1", 50, -20, "A", 60, -20)
+        srv.add_note("2 x Ø10 THRU", 30, 50, view="VIEW1", leader_x=24, leader_y=13.5)
+        out = [srv.add_gdt("VIEW1", 0, 0, 0, 0, "position", 0.2, "A", diameter_zone=True, note=1),
+               srv.add_datum("VIEW1", 0, 0, "B", 0, 0, note=1)]
+        assert "frame under" in out[1], out
+        found = whats("4")[1]
+        assert found == ["datum B is not used by any frame"], found
+        srv.inv.active_drawing().ActiveSheet.SketchedSymbols.Item(2).Delete()
+        return " | ".join(out)
+    check("add_gdt and add_datum on a note", on_note)
+
+    def inside():
+        srv.add_note("INSIDE", 0, -5, view="VIEW1")
+        found = [w for w in whats("3")[1] if "stands inside the part" in w]
+        assert len(found) == 1 and "INSIDE" in found[0], found
+        listed = json.loads(srv.list_notes())
+        srv.delete_note(str([n["index"] for n in listed if n["text"] == "INSIDE"][0]))
+        return found[0]
+    check("audit_drawing finds text inside the part", inside)
+
+    def tidy():
+        srv.add_dimension("VIEW1", "horizontal", -50, 0, 50, 0, text_x=0, text_y=-36)
+        srv.add_dimension("VIEW1", "horizontal", -50, 0, -20, 15, text_x=-35, text_y=-38)
+        srv.add_dimension("VIEW1", "horizontal", -50, 0, 20, 15, text_x=-15, text_y=-40)
+        srv.add_dimension("VIEW1", "vertical", 0, -30, 0, 30, text_x=-60, text_y=0)
+        srv.add_dimension("VIEW2", "horizontal", -4, 0, 4, 0, text_x=0, text_y=40)
+        assert any("mm apart" in w for w in whats("3")[1]), whats("3")[1]
+        out = srv.tidy_dimensions("VIEW1")
+        sheet = srv.inv.active_drawing().ActiveSheet
+        rows = {e["text"]: e["at"] for e in srv.inv._linear_dimensions(sheet) if e["view"] == "VIEW1"}
+        for text, at in (("30", 140), ("70", 132), ("100", 124), ("60", 90)):
+            assert abs(rows[text] - at) < 0.5, rows
+        assert whats("1")[1] == [] and not any("mm apart" in w for w in whats("3")[1]), whats()[1]
+        return f"{out} | {rows}"
+    check("tidy_dimensions stacks rows, shortest nearest", tidy)
+    srv.inv.active_document().Close(True)
+    close_audit_files()
+
+
 def server_only():
     """Tools that live only in server.py."""
     check("execute_python stdout", lambda: _equal(srv.execute_python("print(1 + 1)"), "2"))
@@ -1186,7 +1268,7 @@ def _equal(actual, expected):
 
 def main():
     for group in (solid_block, revolves, extrude_variants, sheet_metal, drawing, assembly, weldment,
-                  drawing_edits, drawing_layout,
+                  drawing_edits, drawing_layout, drawing_audit,
                   server_only):
         print(f"\n{group.__name__}: {group.__doc__}", flush=True)
         try:

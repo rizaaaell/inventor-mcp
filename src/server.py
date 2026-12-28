@@ -821,7 +821,7 @@ def set_tolerance(index: int, kind: str, upper: float = 0, lower: float = 0, fit
 def add_gdt(view: str, x: float, y: float, text_x: float, text_y: float,
             characteristic: str, tolerance: float, datums: str = "",
             diameter_zone: bool = False, attach: bool = True, leader: bool = True,
-            dimension: int = 0, modifier: str = "") -> str:
+            dimension: int = 0, modifier: str = "", note: int = 0) -> str:
     """Feature control frame, with a leader to the curve nearest (x, y).
 
     Args:
@@ -842,22 +842,25 @@ def add_gdt(view: str, x: float, y: float, text_x: float, text_y: float,
         dimension: index from list_dimensions; the frame goes right under that dimension's
                    text with no leader (x, y, text_x, text_y ignored). Use it for a size
                    feature: position under the hole note, runout under a diameter.
+        note: the same under a note, index from list_notes (hole sizes given as a note).
     """
     return inv.add_gdt(view, x, y, text_x, text_y, characteristic, tolerance, datums,
-                       diameter_zone, attach, leader, dimension, modifier)
+                       diameter_zone, attach, leader, dimension, modifier, note)
 
 
 @mcp.tool()
 def add_datum(view: str, x: float, y: float, label: str, text_x: float, text_y: float,
-              attach: bool = True, dimension: int = 0) -> str:
+              attach: bool = True, dimension: int = 0, note: int = 0) -> str:
     """Datum feature symbol: the letter in a box at (text_x, text_y), with a filled triangle
     on the curve nearest (x, y). attach False puts the triangle exactly at (x, y), e.g. on
     the extension line of a diameter dimension to make the axis the datum.
     dimension: index from list_dimensions; the triangle goes on that size dimension's text
     shoulder near its leader, with a square leader down to the box (x, y, text_x, text_y ignored). This is how an
     axis (bore, shaft seat) becomes a datum.
+    note: the same for a hole size given as a note, index from list_notes. A frame already
+    under that size carries the triangle, so place the frame first.
     Points are model mm from the view center."""
-    return inv.add_datum(view, x, y, label, text_x, text_y, attach, dimension)
+    return inv.add_datum(view, x, y, label, text_x, text_y, attach, dimension, note)
 
 
 @mcp.tool()
@@ -902,6 +905,30 @@ def list_views() -> str:
     """Views on the active sheet with scale, center and box (mm), plus layout problems:
     views outside the border, overlapping views or title block, overlapping texts."""
     return json.dumps(inv.list_views(), indent=1, ensure_ascii=False)
+
+
+@mcp.tool()
+def audit_drawing() -> str:
+    """Quality check of the finished drawing, all sheets. Run it before every export.
+    Findings come in the order a reader needs the drawing: 1 overall sizes, 2 cost data
+    (material, title block, hole sizes and counts, open TBDs), 3 legibility (texts crossed by
+    lines, crowded extension lines, dimension spacing, detached dimensions, drawn work
+    surfaces), 4 datums and frames (floating frames, datums on hole edges, unknown letters).
+    Each finding has a severity and a fix. Errors mean rework; look at each warning."""
+    return json.dumps(inv.audit_drawing(), indent=1, ensure_ascii=False)
+
+
+@mcp.tool()
+def tidy_dimensions(view: str, first: float = 10, step: float = 8) -> str:
+    """Stack a view's horizontal and vertical dimensions in even rows outside the part, shortest
+    nearest. Each keeps its side; dimensions whose line runs inside the outline stay put.
+
+    Args:
+        view: view name.
+        first: mm from the outline to the first dimension line.
+        step: mm between dimension lines.
+    """
+    return inv.tidy_dimensions(view, first, step)
 
 
 @mcp.tool()
