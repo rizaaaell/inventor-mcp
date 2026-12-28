@@ -16,6 +16,19 @@ the tools place things where you say and tell you when something collides.
 - The model must be saved (`save_document("C:/.../part.ipt")`). Views reference files.
 - Work only in the user's test or project folders. Do not delete or overwrite other files.
 
+**Ask first, once.** Look in the model, its iProperties and files the user pointed to. Then
+ask in one message for whatever is still missing and only the user can know:
+
+- who reads the drawing and what for (workshop, cost report, both);
+- raw material and stock; for a laminate the layup: plies in order, material, gsm, core, inserts;
+- **function: how the part is mounted (which holes, faces or edges), what mates with it and
+  what must line up.** Datums, fits and GD&T follow from this and the model does not show it,
+  so always ask unless the user or an assembly already tells you;
+- title block: part number, revision, who made and who checked it.
+
+Do not hold up the views and sizes while waiting. What stays unanswered is printed as "TBD",
+never guessed, and listed as a question in the report.
+
 ## Two coordinate frames (the most common source of mistakes)
 
 | Used by | Frame |
@@ -155,6 +168,9 @@ A part drawing without datums is not finished. The general tolerances in the tit
 cover plain sizes only; every functional feature needs its own control. Before export,
 each machined part drawing has **all** of these:
 
+0. **Function comes from the user** (see "Ask first, once"). Without an answer, choose
+   datums that are easy to measure from, and say in the report which feature each one is, why,
+   and that it is provisional. Never present a guessed datum as functional.
 1. **Datums.** A: the primary functional face (the face it mounts or seats on) or the
    main bore/axis for a turned part. B: the locating axis or bore (or the second face).
    C only when a third direction matters. A face datum: `add_datum` with the triangle on
