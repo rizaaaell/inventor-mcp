@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import time
 import win32com.client
 import pythoncom
 
@@ -1606,8 +1607,9 @@ class InventorConnection:
                 raise RuntimeError(f"Documents in {folder} are still used by {sorted(users)}; close those first")
             for d in top:
                 name = d.FullFileName
+                count = self.app.Documents.Count
                 d.Close(True)
-                if any(o.FullFileName == name for o in inside()):
+                if self.app.Documents.Count >= count:  # reading every name again takes seconds
                     raise RuntimeError(f"Inventor did not close {name}; a dialog may be open in Inventor")
                 closed.append(os.path.basename(name))
         return closed
@@ -1678,15 +1680,61 @@ class InventorConnection:
             if state is None:
                 raise ValueError(f"weldment_state must be one of {', '.join(self._WELD_STATES)}")
             view.SetWeldmentState(state)
+        surfaces = self._hide_work_surfaces(view, model)
         if rotate:
             view.Rotation = math.radians(rotate)
+        if surfaces:
+            view.Position = self._sheet_point(x, y)  # the view shrank to the real outline
         rect = self._place_check(sheet, view)
         note = ""
         if first:
             filled = self._apply_title_defaults(self.active_drawing())
             note = f"; title block defaults filled: {', '.join(filled)}" if filled else ""
+        if surfaces:
+            note += f"; {surfaces} work surface(s) of the model left out"
         kind = "flat pattern" if flat_pattern else orientation
         return f"Base view {view.Name}: {kind}, scale {scale:g}, {self._fmt_rect(rect)}{note}"
+
+    @staticmethod
+    def _hide_work_surfaces(view, model) -> int:
+        """Leave the visible work surfaces of a model out of a new base view: they are drawn
+        like part edges and widen the view. Views made from it follow, the model is not
+        changed. A part without a solid keeps its surfaces, they are all it has."""
+        def visible(definition):
+            try:
+                surfaces = definition.WorkSurfaces
+                count = surfaces.Count
+                if not count or not definition.SurfaceBodies.Count:
+                    return []
+                return [w for w in (surfaces.Item(k) for k in range(1, count + 1)) if w.Visible]
+            except Exception:
+                return []  # weldments and virtual components have none
+
+        definition = model.ComponentDefinition
+        found = visible(definition)
+        if model.DocumentType == 12291:
+            known = {}  # one part can sit in the assembly many times
+            leaves = definition.Occurrences.AllLeafOccurrences
+            for i in range(1, leaves.Count + 1):
+                occurrence = leaves.Item(i)
+                try:
+                    key = occurrence.Definition.Document.InternalName
+                    if key not in known:
+                        known[key] = visible(occurrence.Definition)
+                    for surface in known[key]:
+                        proxy = occurrence.CreateGeometryProxy(surface)
+                        found.append(proxy[-1] if isinstance(proxy, tuple) else proxy)
+                except Exception:
+                    continue  # suppressed
+        hidden = 0
+        for surface in found:
+            try:
+                if view.GetIncludeStatus(surface):
+                    view.SetIncludeStatus(surface, False)
+                    hidden += 1
+            except Exception:
+                continue  # audit_drawing reports what is still drawn
+        return hidden
 
     def create_turned_copy(self, model_path: str, save_path: str, eye: list[float],
                            up: list[float]) -> str:
@@ -2496,6 +2544,17 @@ class InventorConnection:
 
     _CACHE_CURVES_FROM = 300  # below this many curves the boxes cost more than they save
 
+    @staticmethod
+    def _is_tick(curve) -> bool:
+        """A 0.3 mm sketch line that carries a dimension end; it is no geometry of the part."""
+        try:
+            if curve.CurveType != 5123:
+                return False
+            a, b = curve.StartPoint, curve.EndPoint
+            return math.hypot(a.X - b.X, a.Y - b.Y) < 0.031 and curve.ModelGeometry.Type == 83896064
+        except Exception:
+            return False
+
     def _curves_by_distance(self, view, curves, p) -> list[tuple]:
         """(least possible distance in cm, index) of a view's curves, nearest first. An
         assembly view has thousands of curves and every one costs COM calls, so their boxes
@@ -2581,7 +2640,7 @@ class InventorConnection:
                     is_circle = False
                 if circular and not is_circle:
                     continue
-                if best_d is None or d < best_d:
+                if (best_d is None or d < best_d) and not self._is_tick(curve):
                     best, best_d, best_pt = curve, d, foot
         if best is None:
             raise ValueError(f"No {'circular ' if circular else ''}curve in view {view.Name}")
@@ -2743,16 +2802,15 @@ class InventorConnection:
                 if getattr(curve, "CurveType", None) == 5124:  # kCircleCurve; centerlines have none
                     return sheet.CreateGeometryIntent(curve, 57860)
                 return sheet.CreateGeometryIntent(curve)
+            same = self._same_curve(c1, c2)
+            if not corners and self._needs_points(kind, c1, c2, axis1, axis2, same):
+                f1, f2 = self._end_points(v, c1, c2, f1, f2, same)
+                corners = True
             if corners:
-                dim = dims.AddLinear(text, sheet.CreateGeometryIntent(c1, f1),
-                                     sheet.CreateGeometryIntent(c2, f2), dim_type)
-                dx, dy = abs(f1.X - f2.X), abs(f1.Y - f2.Y)
-                want = {"horizontal": dx, "vertical": dy, "aligned": math.hypot(dx, dy)}[kind] * 10 / v.Scale
-                got = dim.ModelValue * 10
-                if abs(got - want) > max(0.05, 0.0005 * want):
-                    dim.Delete()
-                    raise ValueError(f"Inventor measured {got:.2f} between these corners, {want:.2f} apart")
-            elif self._same_curve(c1, c2):
+                dim = self._point_dimension(sheet, v, text, kind, dim_type,
+                                            (intent(c1) if axis1 else c1, f1), (intent(c2) if axis2 else c2, f2),
+                                            (axis1, axis2))
+            elif same:
                 # Both points on one line: the length of that line (e.g. a top edge).
                 dim = dims.AddLinear(text, intent(c1), pythoncom.Missing, dim_type)
             else:
@@ -2790,6 +2848,131 @@ class InventorConnection:
         picked = "curves" if kind in ("horizontal", "vertical", "aligned", "angle") else "curve"
         return (f"{kind.capitalize()} dimension {dim.Text.Text} in {v.Name} "
                 f"(picked {picked} within {miss:.1f} mm); text overlaps: {clashes or 'none'}")
+
+    def _point_dimension(self, sheet, view, text, kind: str, dim_type: int, one, two, ready):
+        """Linear dimension between two sheet points, each given with its curve (or, where
+        ready is set, with a finished intent). Tries the ways to name a curve end until the
+        value is right and the dimension stays attached; else both ends hang on ticks in a
+        view sketch, as inside a spline no intent is reliable."""
+        dims = sheet.DrawingDimensions.GeneralDimensions
+        (c1, f1), (c2, f2) = one, two
+        dx, dy = abs(f1.X - f2.X), abs(f1.Y - f2.Y)
+        want = {"horizontal": dx, "vertical": dy, "aligned": math.hypot(dx, dy)}[kind] * 10 / view.Scale
+
+        def right(dim):
+            return abs(dim.ModelValue * 10 - want) <= max(0.05, 0.0005 * want)
+
+        def intents(curve, point, done):
+            if done:
+                return [curve]
+            kind_of = getattr(curve, "CurveType", None)
+            if kind_of == 5124:
+                return [sheet.CreateGeometryIntent(curve, 57860)]  # center
+            ends = []
+            for name, code in (("StartPoint", 57857), ("EndPoint", 57858)):
+                try:
+                    end = getattr(curve, name)
+                    if math.hypot(end.X - point.X, end.Y - point.Y) < 1e-4:
+                        ends.append(code)
+                except Exception:
+                    continue
+            # A coordinate gives the right value on a spline end, but a detached dimension.
+            order = [point, *ends] if kind_of == 5123 else [*ends, point]
+            found = []
+            for where in order:
+                try:
+                    found.append(sheet.CreateGeometryIntent(curve, where))
+                except pythoncom.com_error:
+                    continue
+            return found
+
+        for a in intents(c1, f1, ready[0]):
+            for b in intents(c2, f2, ready[1]):
+                try:
+                    dim = dims.AddLinear(text, a, b, dim_type)
+                except pythoncom.com_error:
+                    continue
+                if right(dim) and dim.Attached:
+                    return dim
+                dim.Delete()
+        if want < 1e-3:
+            raise ValueError(f"The two points are 0 apart in the {kind} direction")
+        tg = self._tg()
+        sketch = view.Sketches.Add()
+        sketch.Name = f"Points {time.time_ns()}"
+        sketch.Edit()
+        try:
+            tx, ty = {"horizontal": (0, 0.015), "vertical": (0.015, 0)}.get(
+                kind, (-(f2.Y - f1.Y) / math.hypot(dx, dy) * 0.015, (f2.X - f1.X) / math.hypot(dx, dy) * 0.015))
+            ticks = [sketch.SketchLines.AddByTwoPoints(
+                *(sketch.SheetToSketchSpace(tg.CreatePoint2d(f.X + k * tx, f.Y + k * ty)) for k in (-1, 1)))
+                for f in (f1, f2)]
+        finally:
+            sketch.ExitEdit()
+        dim = dims.AddLinear(text, *(sheet.CreateGeometryIntent(t) for t in ticks), dim_type)
+        if not right(dim):
+            got = dim.ModelValue * 10
+            dim.Delete()
+            sketch.Delete()
+            raise ValueError(f"Inventor measured {got:.2f} between these points, {want:.2f} apart")
+        dim.AttributeSets.Add("mcpPoints").Add("sketch", 14595, sketch.Name)  # kStringType
+        return dim
+
+    def _needs_points(self, kind: str, c1, c2, axis1: bool, axis2: bool, same: bool) -> bool:
+        """Whether a linear dimension must run between two points. Between whole curves
+        Inventor takes their nearest points when a spline, an ellipse or a slanted line is
+        involved: 60,56 for two spline ends 190 apart."""
+        def free(curve, axis):
+            return not axis and curve.CurveType in (5126, 5127, 5128) and self._straight(curve) is None
+
+        def square(curve):
+            # True when the measured direction meets the line at a right angle.
+            (ax, ay), (bx, by) = self._straight(curve)
+            along, across = (bx - ax, by - ay) if kind == "horizontal" else (by - ay, bx - ax)
+            return abs(along) <= 1e-4 * abs(across)
+
+        if free(c1, axis1) or free(c2, axis2):
+            return True
+        lines = [c for c, axis in ((c1, axis1), (c2, axis2)) if not axis and self._straight(c)]
+        if kind == "aligned":
+            return False
+        if same:
+            (ax, ay), (bx, by) = self._straight(c1) or ((0, 0), (0, 0))
+            return min(abs(bx - ax), abs(by - ay)) > 1e-4  # a slanted line: not its length
+        return any(not square(c) for c in lines)
+
+    def _end_points(self, view, c1, c2, f1, f2, same: bool):
+        """The two points a dimension between free curves runs to: the end of a curve within
+        1 mm of the picked point, else the point itself. Two points on one slanted line mean
+        its ends."""
+        if same and self._straight(c1):
+            return c1.StartPoint, c1.EndPoint
+
+        def settle(curve, foot):
+            if getattr(curve, "CurveType", None) in (None, 5124):
+                return foot
+            for name in ("StartPoint", "EndPoint"):
+                try:
+                    end = getattr(curve, name)
+                    if math.hypot(end.X - foot.X, end.Y - foot.Y) * 10 / view.Scale <= 1:
+                        return end
+                except Exception:
+                    continue
+            if curve.CurveType not in (5126, 5127, 5128):
+                return foot
+            # The pick used 24 chords; come within microns of the curve itself.
+            ev = curve.Evaluator2D
+            lo, hi = ev.GetParamExtents()[-2:]
+            for _ in range(3):
+                n = 60
+                got = ev.GetPointAtParam([lo + (hi - lo) * k / n for k in range(n + 1)], [0.0] * (2 * n + 2))
+                xy = next(p for p in got if isinstance(p, (tuple, list)) and len(p) == 2 * n + 2)
+                k = min(range(n + 1), key=lambda k: math.hypot(xy[2 * k] - foot.X, xy[2 * k + 1] - foot.Y))
+                best = (xy[2 * k], xy[2 * k + 1])
+                step = (hi - lo) / n
+                lo, hi = max(lo, lo + (k - 1) * step), min(hi, lo + (k + 1) * step)
+            return self._tg().CreatePoint2d(*best)
+        return settle(c1, f1), settle(c2, f2)
 
     def _linear_pick(self, sheet, view, x: float, y: float):
         """(curve or centerline, distance mm, foot Point2d, is_axis) for one end of a linear
@@ -2907,7 +3090,7 @@ class InventorConnection:
                 d = ((q.X - p.X) ** 2 + (q.Y - p.Y) ** 2) ** 0.5
                 # A straight line wins a tie: Inventor may measure an arc from its other end.
                 rank = d + (0 if curve.CurveType == 5123 else 1e-3)
-                if best is None or rank < best[3]:
+                if (best is None or rank < best[3]) and not self._is_tick(curve):
                     best = (curve, d, q, rank)
         if best is None:
             raise ValueError(f"No curve ends in {view.Name}")
@@ -3136,9 +3319,24 @@ class InventorConnection:
             raise ValueError(f"Dimension index {bad} out of range 1..{count}")
         removed = []
         for i in sorted(set(indices), reverse=True):
-            removed.append(dims.Item(i).Text.Text)
-            dims.Item(i).Delete()
+            dim = dims.Item(i)
+            removed.append(dim.Text.Text)
+            ticks = None
+            if dim.AttributeSets.NameIsUsed("mcpPoints"):
+                ticks = dim.AttributeSets.Item("mcpPoints").Item("sketch").Value
+            dim.Delete()
+            if ticks:
+                self._delete_view_sketch(ticks)
         return f"Deleted {len(removed)} dimension(s): {', '.join(reversed(removed))}"
+
+    def _delete_view_sketch(self, name: str) -> None:
+        views = self.active_drawing().ActiveSheet.DrawingViews
+        for i in range(1, views.Count + 1):
+            sketches = views.Item(i).Sketches
+            for k in range(sketches.Count, 0, -1):
+                if sketches.Item(k).Name == name:
+                    sketches.Item(k).Delete()
+                    return
 
     def move_dimension(self, index: int, text_x: float, text_y: float) -> str:
         """Move the text of the dimension list_dimensions reports at index. The position is

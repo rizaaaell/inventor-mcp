@@ -247,14 +247,14 @@ holes, inserts), so keep it simple.
 
 Freeform geometry breaks some drawing tools:
 
-- Visible work surfaces in the part are drawn in every view and corrupt outline, sections
-  and extents. In each view: `view.SetIncludeStatus(work_surface, False)` with
-  `execute_python`. Do not change the visibility in the user's model.
-- **`add_dimension` between ends of spline edges can return a wrong value without a
-  warning** (396,94 for an edge of 491,2). Compare every overall size with model
-  coordinates. Reliable way: in a sketch on the view draw a 1 mm line at each point
-  (`view.ModelToSheetSpace`, then `sketch.SheetToSketchSpace`) and dimension between the
-  two lines with `GeneralDimensions.AddLinear`. Check that `Attached` is True.
+- Visible work surfaces of the model are left out of new base views, and of the views made from
+  them; the result says how many. Views made earlier or by hand can still show them:
+  `audit_drawing` reports it, `view.SetIncludeStatus(work_surface, False)` with
+  `execute_python` cures it. Do not change the visibility in the user's model.
+- `add_dimension` on splines and slanted edges measures between the two points you give, an end
+  of a curve within 1 mm of the point wins, and it refuses a value that does not match. For
+  the outermost width or height of a curved outline use `add_overall_dimensions`: a point
+  near the top of a curve is not its top. Still compare overall sizes with the model.
 - Holes in freeform faces are splines too: no automatic centre mark or diameter. Draw the
   centre cross in the view sketch and state the size with `add_note`.
 - `sectionView.SectionDepth = 0.1` (cm) shows only the cut, without the curved part behind.

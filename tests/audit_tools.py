@@ -1391,6 +1391,88 @@ def line_diagram():
     srv.inv.active_document().Close(True)
 
 
+def freeform():
+    """Dimensions between spline ends and on slanted edges; work surfaces stay out of views."""
+    close_audit_files()
+    path, asm = OUT / "audit_freeform.ipt", OUT / "audit_freeform.iam"
+    srv.create_part("audit_freeform")
+    inv = srv.inv
+    d, tg = inv.active_document(), inv._tg()
+    c = d.ComponentDefinition
+
+    def pt(x, y):
+        return tg.CreatePoint2d(x / 10, y / 10)
+
+    sketch = c.Sketches.Add(c.WorkPlanes.Item(3))
+
+    def spline(points):
+        fit = inv.app.TransientObjects.CreateObjectCollection()
+        for q in points:
+            fit.Add(q)
+        return sketch.SketchSplines.Add(fit)
+
+    low = spline([pt(-100, 0), pt(-40, 22), pt(30, -8), pt(100, 15)])
+    edge = sketch.SketchLines.AddByTwoPoints(low.EndSketchPoint, pt(90, 70))
+    top = spline([edge.EndSketchPoint, pt(20, 95), pt(-60, 60), pt(-80, 80)])
+    sketch.SketchLines.AddByTwoPoints(top.EndSketchPoint, low.StartSketchPoint)
+    c.Features.ExtrudeFeatures.AddByDistanceExtent(sketch.Profiles.AddForSolid(), 1, 20993, 20481)
+    helper = c.Sketches.Add(c.WorkPlanes.Item(3))
+    helper.SketchLines.AddByTwoPoints(pt(-110, 40), pt(170, 50))
+    c.Features.ExtrudeFeatures.AddByDistanceExtent(helper.Profiles.AddForSurface(), 3, 20993, 20484)
+    surface = c.WorkSurfaces.Item(1)
+    srv.save_document(str(path))
+    srv.create_assembly()
+    for x in (0, 1):
+        srv.place_component(str(path), 250 * x, 0, 0)
+    srv.save_document(str(asm))
+    srv.create_drawing("iso")
+
+    def left_out():
+        out = srv.add_base_view(str(path), 150, 190, 1)
+        name = out.split()[2].rstrip(":")
+        view = inv._view(name)
+        r = inv._view_rect(view)
+        assert abs((r[2] - r[0]) - 204) < 1.5 and abs((r[0] + r[2]) / 2 - 150) < 0.1, (r, out)
+        srv.add_projected_view(name, 150, 80)
+        child = view.Parent.DrawingViews.Item(view.Parent.DrawingViews.Count)
+        assert not child.GetIncludeStatus(surface) and surface.Visible, "projected view or model"
+        return out
+    check("add_base_view leaves work surfaces out", left_out)
+
+    view = inv.active_drawing().ActiveSheet.DrawingViews.Item(1)
+    origin, mid = view.ModelToSheetSpace(tg.CreatePoint(0, 0, 0)), view.Center
+    ox, oy = (origin.X - mid.X) * 10, (origin.Y - mid.Y) * 10
+    dims = inv.active_drawing().ActiveSheet.DrawingDimensions.GeneralDimensions
+    a0, a1, b0, b1 = (-100, 0), (100, 15), (90, 70), (-80, 80)
+
+    def distances():
+        got = []
+        for kind, p, q, want in (("horizontal", a0, a1, 200), ("aligned", a0, a1, 200.561),
+                                 ("horizontal", a0, b0, 190), ("vertical", a0, b0, 70),
+                                 ("horizontal", a1, b1, 180), ("vertical", a0, b1, 80),
+                                 ("aligned", a1, b1, 191.377), ("horizontal", (-90, 40), (-90, 40), 20),
+                                 ("horizontal", (-40, 22), (30, -8), 70)):
+            srv.add_dimension(view.Name, kind, p[0] + ox, p[1] + oy, q[0] + ox, q[1] + oy,
+                              text_x=ox, text_y=oy - 30)
+            dim = dims.Item(dims.Count)
+            got.append((kind, want, round(dim.ModelValue * 10, 3), dim.Attached))
+            srv.delete_dimension(str(dims.Count))
+        wrong = [g for g in got if abs(g[1] - g[2]) > 0.06 or not g[3]]
+        assert not wrong, wrong
+        assert view.Sketches.Count == 0, "helper sketch left behind"
+        return got
+    check("add_dimension between spline ends and slanted edges", distances)
+
+    def in_assembly():
+        srv.add_sheet()
+        out = srv.add_base_view(str(asm), 200, 180, 0.5)
+        assert "2 work surface(s)" in out, out
+        return out
+    check("add_base_view leaves work surfaces of assembly parts out", in_assembly)
+    inv.active_document().Close(True)
+    close_audit_files()
+
+
 def _equal(actual, expected):
     assert actual == expected, f"{actual!r} != {expected!r}"
     return actual
@@ -1400,7 +1482,7 @@ def main():
     if len(sys.argv) > 1:
         srv.connect()  # normally the first check of solid_block
     for group in (solid_block, revolves, extrude_variants, sheet_metal, drawing, assembly, weldment,
-                  drawing_edits, drawing_layout, drawing_audit, data_tables, line_diagram,
+                  drawing_edits, drawing_layout, drawing_audit, data_tables, line_diagram, freeform,
                   server_only):
         if len(sys.argv) > 1 and group.__name__ not in sys.argv[1:]:
             continue  # group names on the command line run only those groups

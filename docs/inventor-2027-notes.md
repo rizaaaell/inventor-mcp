@@ -528,3 +528,16 @@ fully dimensioned sheets, all through `execute_python`. None of it is a tool yet
 - **`export_document`** found no translator (see above) and fell back to
   `doc.SaveAs` for add-ins without `SaveCopyAs`, which would have written an `.ipt`
   under the export name. The fallback is gone; a missing output file raises.
+
+## Spline ends and work surfaces in drawings (2026-12-30)
+
+- `AddLinear` between whole curves takes their nearest points when a spline or a slanted line
+  is involved: 60,56 for two spline ends 190 apart. A slanted line dimensioned with one intent
+  gives its length, also for a vertical dimension (82,46 for a height of 80).
+- `CreateGeometryIntent(spline, 57857)` is its `StartPoint`, `57858` its `EndPoint`: right value
+  and `Attached` True. A `Point2d` on a spline can give the right value, but `Attached` is False,
+  and mixed with other curves also a wrong value. Between two lines a `Point2d` stays attached.
+- Inside a spline no intent stays attached; a short line in a view sketch does.
+- `DrawingView.GetIncludeStatus` / `SetIncludeStatus(work_surface, False)`: projected and
+  section views inherit it from the base view. In an assembly view pass the proxy from
+  `occurrence.CreateGeometryProxy(work_surface)`. A shown surface widens the view.
