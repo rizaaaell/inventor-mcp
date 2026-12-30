@@ -104,7 +104,11 @@ def solid_block():
         units = srv.inv.active_document().UnitsOfMeasure.LengthUnits
         assert units == 11269, f"length units {units}, expected 11269 (mm)"
         return out
+    failed = counts["FAIL"]
     check("create_part metric", make)
+    if counts["FAIL"] > failed:
+        # The next steps would edit whatever document is active.
+        sys.exit("create_part failed; check the active Inventor project, nothing else was run")
     check("status", lambda: json.loads(srv.status())["name"])
     check("transaction begin", lambda: srv.transaction("begin", "audit"))
 
@@ -1237,6 +1241,61 @@ def drawing_audit():
     close_audit_files()
 
 
+def data_tables():
+    """add_data_table: values, contradictions, a coil spring read from the model."""
+    close_audit_files()
+    part = OUT / "audit_spring.ipt"
+    srv.create_part("audit_spring")
+    comp = srv.inv.active_document().ComponentDefinition
+    tg = srv.inv.app.TransientGeometry
+    sketch = comp.Sketches.Add(comp.WorkPlanes.Item(3))
+    axis = sketch.SketchLines.AddByTwoPoints(tg.CreatePoint2d(0, 0), tg.CreatePoint2d(0, 3))
+    axis.Construction = True
+    sketch.SketchCircles.AddByCenterRadius(tg.CreatePoint2d(1, 0), 0.1)  # wire 2, mean 20
+    comp.Features.CoilFeatures.AddByPitchAndRevolution(
+        sketch.Profiles.AddForSolid(), axis, "5 mm", "6 ul", 20481, False)
+    srv.save_document(str(part))
+    srv.create_drawing()
+    srv.add_base_view(str(part), 150, 180, 1)
+
+    def spring():
+        out = json.loads(srv.add_data_table("spring", str(part)))
+        rows = dict(out["rows"])
+        assert rows["Outer Diameter"] == "22 mm" and rows["Gap"] == "3 mm" and rows["Total Coils"] == "6", rows
+        assert out["ask_user_for"] == ["end_type"], out
+        report = json.loads(srv.audit_drawing())
+        assert any("end_type is still TBD" in f["what"] for f in report["findings"]), report
+        return rows
+    check("add_data_table reads a coil and asks for the end type", spring)
+
+    def solid():
+        v = srv.inv._measure_spring_solid(comp)
+        assert abs(v["wire_diameter"] - 2) < 0.05 and abs(v["pitch"] - 5) < 0.05, v
+        return v
+    check("spring measured without its Coil feature", solid)
+
+    def refused():
+        for kind, values in (("gear", {"teeth": 65, "module": 0.55, "pitch_diameter": 35.6}),
+                             ("spring", {"wire_diameter": 3.5, "pitch": 6.8, "gap": 2.8}),
+                             ("sprocket", {"teeth": 10, "chain_pitch": 15.875, "pitch_diameter": 50})):
+            try:
+                srv.add_data_table(kind, values=json.dumps(values))
+            except ValueError as exc:
+                assert "contradict" in str(exc), exc
+            else:
+                raise AssertionError(f"accepted {values}")
+        return "3 contradictions refused"
+    check("add_data_table refuses contradicting values", refused)
+
+    def stacked():
+        out = json.loads(srv.add_data_table("gear", values='{"teeth": 20, "module": 2, "pressure_angle": 20}'))
+        assert dict(out["rows"])["Pitch Diameter"] == "40 mm" and not out["ask_user_for"], out
+        return out["table"]
+    check("second table stands on the first", stacked)
+    # Unsaved, so close_audit_files of the next group would not find it.
+    srv.inv.active_drawing().Close(True)
+
+
 def server_only():
     """Tools that live only in server.py."""
     check("execute_python stdout", lambda: _equal(srv.execute_python("print(1 + 1)"), "2"))
@@ -1261,15 +1320,90 @@ def server_only():
     check("reload_api", reload)
 
 
+def line_diagram():
+    """add_line_diagram, fastener names, a view turned on the sheet, the curve box cache."""
+    close_audit_files()
+    block, bolt = OUT / "audit_ld_block.ipt", OUT / "ISO 4762 - M6 x 20.ipt"
+    for path, size in ((block, 60), (bolt, 6)):
+        srv.create_part(path.stem)
+        srv.create_sketch("XY")
+        srv.draw_rectangle(0, 0, size, size / 2)
+        srv.extrude(10)
+        srv.save_document(str(path))
+    asm = OUT / "audit_ld.iam"
+    srv.create_assembly()
+    for path, x in ((block, 0), (bolt, 80), (bolt, 100)):
+        srv.place_component(str(path), x, 0, 0)
+    srv.inv.active_document().ComponentDefinition.Occurrences.Item(3).Suppress(True)
+    srv.save_document(str(asm))
+    check("count_fasteners counts suppressed ones",
+          lambda: _equal(srv.inv.count_fasteners(str(asm)),
+                         {"counts": {("SOCKET HEAD SCREW", "M6 x 20"): 2}, "suppressed": 1}))
+    srv.create_drawing()
+    box = {"w": 60, "h": 40, "path": str(block), "orientation": "front"}
+
+    def diagram():
+        out = json.loads(srv.add_line_diagram(
+            json.dumps([{"id": "a", "label": "TANK", "x": 60, "y": 200, **box, "table_side": "bottom",
+                         "parts": [["PUMP", "TBD", "1"]]},
+                        {"id": "b", "label": "BRAKE", "x": 200, "y": 200, **box}]),
+            json.dumps([{"from": "a", "to": "b", "length": 950}]), "±20"))
+        assert out["lines"] == 1 and not out["problems"], out
+        dims = srv.inv.list_dimensions()
+        assert [d["text"] for d in dims] == ["950 ±20"], dims
+        assert srv.inv.active_drawing().ActiveSheet.CustomTables.Count == 1
+        wrong = [f["what"] for f in srv.inv.audit_drawing()["findings"] if "overall size" in f["what"]]
+        assert not wrong, wrong  # the pictures are not dimensioned
+        return out
+    check("add_line_diagram", diagram)
+
+    def bent():
+        try:
+            srv.add_line_diagram(
+                json.dumps([{"id": "a", "x": 60, "y": 90, "w": 20, "h": 20},
+                            {"id": "b", "x": 200, "y": 140, "w": 20, "h": 20}]),
+                json.dumps([{"from": "a", "to": "b"}]))
+        except ValueError as exc:
+            return str(exc)
+        raise AssertionError("accepted")
+    check("add_line_diagram refuses a bent line", bent)
+
+    def turned():
+        text = srv.add_base_view(str(block), 330, 200, 1, "front", rotate=90)
+        view = srv.inv._view(text.split("Base view ")[1].split(":")[0])
+        assert view.Height > view.Width, (view.Width, view.Height)
+        return text
+    check("add_base_view rotate", turned)
+
+    def ordered():
+        inv = srv.inv
+        view = inv._view("VIEW1")
+        curves = view.DrawingCurves
+        plain = inv._closest_on_curve(view, 25, 3)[1:]
+        inv._CACHE_CURVES_FROM = 1
+        try:
+            fast = inv._closest_on_curve(view, 25, 3)[1:]
+        finally:
+            del inv._CACHE_CURVES_FROM
+        assert abs(plain[0] - fast[0]) < 1e-6 and plain[1].DistanceTo(fast[1]) < 1e-6, (plain, fast)
+        return f"{curves.Count} curves, {fast[0]:.2f} mm"
+    check("nearest curve is the same with the box cache", ordered)
+    srv.inv.active_document().Close(True)
+
+
 def _equal(actual, expected):
     assert actual == expected, f"{actual!r} != {expected!r}"
     return actual
 
 
 def main():
+    if len(sys.argv) > 1:
+        srv.connect()  # normally the first check of solid_block
     for group in (solid_block, revolves, extrude_variants, sheet_metal, drawing, assembly, weldment,
-                  drawing_edits, drawing_layout, drawing_audit,
+                  drawing_edits, drawing_layout, drawing_audit, data_tables, line_diagram,
                   server_only):
+        if len(sys.argv) > 1 and group.__name__ not in sys.argv[1:]:
+            continue  # group names on the command line run only those groups
         print(f"\n{group.__name__}: {group.__doc__}", flush=True)
         try:
             group()

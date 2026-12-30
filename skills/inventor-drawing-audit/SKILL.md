@@ -45,6 +45,8 @@ question for the user, not something to fill in.
 | size, position and datum of one hole | hole note, then `add_gdt(note=i)`, then `add_datum(note=i)`: one block |
 | text crossed by a line | `move_dimension`; a leader note is deleted and placed again |
 | text inside the part | dimensions, notes, radii, frames and datums all go outside; the leader crosses the outline |
+| data table contradicts itself or shows TBD | ask which value is right; see "Gears, sprockets, splines and springs" in `inventor-drawing` |
+| dozens of center marks on teeth | delete them, run `add_centerlines(view)` again |
 | detached dimension | delete and place again; compare its value with the model |
 
 **Crowded corner.** Small steps dimensioned far from their features (20,4 and 19,1 at the

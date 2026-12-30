@@ -1632,8 +1632,9 @@ class InventorConnection:
                       orientation: str = "front", style: str = "visible",
                       design_view: str = "", positional: str = "",
                       spin: float = 0, spin_axis: str = "Z", weldment_state: str = "",
-                      flat_pattern: bool = False) -> str:
-        """spin turns the camera of the orientation by that many degrees about the model's
+                      flat_pattern: bool = False, rotate: float = 0) -> str:
+        """rotate turns the finished view on the sheet, degrees counterclockwise.
+        spin turns the camera of the orientation by that many degrees about the model's
         spin_axis, e.g. so the bolts of a flange stop hiding each other in an iso view.
         flat_pattern: the unfolded blank of a sheet metal part (made if the part has none)."""
         sheet = self.active_drawing().ActiveSheet
@@ -1677,6 +1678,8 @@ class InventorConnection:
             if state is None:
                 raise ValueError(f"weldment_state must be one of {', '.join(self._WELD_STATES)}")
             view.SetWeldmentState(state)
+        if rotate:
+            view.Rotation = math.radians(rotate)
         rect = self._place_check(sheet, view)
         note = ""
         if first:
@@ -1684,6 +1687,37 @@ class InventorConnection:
             note = f"; title block defaults filled: {', '.join(filled)}" if filled else ""
         kind = "flat pattern" if flat_pattern else orientation
         return f"Base view {view.Name}: {kind}, scale {scale:g}, {self._fmt_rect(rect)}{note}"
+
+    def create_turned_copy(self, model_path: str, save_path: str, eye: list[float],
+                           up: list[float]) -> str:
+        """Assembly holding the model turned so that direction eye faces the viewer of its
+        front view and direction up points up: the true shape of a slanted plane, e.g. the
+        plane of a tube bend. Views with a free camera refuse dimensions; this one's front
+        view takes them."""
+        model = self._open_model(model_path)
+        size = math.hypot(*eye)
+        if len(eye) != 3 or len(up) != 3 or not size:
+            raise ValueError("eye and up are directions [x, y, z]")
+        z = [c / size for c in eye]
+        along = sum(p * q for p, q in zip(z, up))
+        y = [p - along * q for p, q in zip(up, z)]
+        size = math.hypot(*y)
+        if size < 1e-6:
+            raise ValueError("up runs along eye; give another direction")
+        y = [c / size for c in y]
+        x = [y[1] * z[2] - y[2] * z[1], y[2] * z[0] - y[0] * z[2], y[0] * z[1] - y[1] * z[0]]
+        turn = self._tg().CreateMatrix()
+        turn.PutMatrixData([*x, 0.0, *y, 0.0, *z, 0.0, 0.0, 0.0, 0.0, 1.0])
+        copy = self.app.Documents.Add(12291, self.app.FileManager.GetTemplateFile(12291), False)
+        occurrence = copy.ComponentDefinition.Occurrences.Add(model.FullFileName, turn)
+        occurrence.Grounded = True
+        source, target = model.PropertySets.Item(3), copy.PropertySets.Item(3)
+        for name in ("Part Number", "Description"):
+            target.Item(name).Value = source.Item(name).Value
+        copy.PropertySets.Item(4).Add("yes", "TurnedCopy")  # audit: no overall sizes from this view
+        with self._silent():
+            copy.SaveAs(os.path.abspath(save_path), False)
+        return f"Turned copy saved as {os.path.abspath(save_path)}; draw its front view"
 
     def _spun_camera(self, sheet, model, orient: int, spin: float, axis: str):
         """Camera of a standard orientation turned about a model axis through its target."""
@@ -1800,6 +1834,226 @@ class InventorConnection:
             None, scale, True, label)
         rect = self._place_check(sheet, view)
         return f"Detail view {view.Name} from {parent}: scale {scale:g}, {self._fmt_rect(rect)}"
+
+    @staticmethod
+    def _hide_inner_edges(view) -> int:
+        """In a flat pattern view of a tube, hide the edges of the inner wall: next to a cope
+        they show as a second outline. The outer wall is the face towards the viewer."""
+        hidden = 0
+        curves = view.DrawingCurves
+        for i in range(1, curves.Count + 1):
+            curve = curves.Item(i)
+            try:
+                faces = curve.ModelGeometry.Faces
+                outer = any(faces.Item(k).SurfaceType == 5890 and faces.Item(k).Geometry.Normal.Z
+                            * (-1 if faces.Item(k).IsParamReversed else 1) > 0.9
+                            for k in range(1, faces.Count + 1))
+            except Exception:
+                continue  # no model edge, e.g. the center line
+            if not outer:
+                for j in range(1, curve.Segments.Count + 1):
+                    curve.Segments.Item(j).Visible = False
+                hidden += 1
+        return hidden
+
+    def add_notch_templates(self, flat_path: str, part: str, left_end: str, right_end: str) -> str:
+        """Fill an empty A3 sheet with 1:1 wrap-around templates of both ends of a tube from
+        its create_tube_flat_pattern copy: a 1:5 overview with the distance between the two
+        templates, the ends at true size, a 100 mm check line and the wrapping notes."""
+        doc = self.active_drawing()
+        sheet = doc.ActiveSheet
+        if sheet.DrawingViews.Count:
+            raise ValueError("The sheet has views already; use an empty A3 sheet")
+        if abs(sheet.Width - 42) > 0.1:
+            raise ValueError("The templates are laid out for A3 landscape")
+        flat = self._open_model(flat_path).ComponentDefinition.FlatPattern
+        length, around = flat.Length * 10, flat.Width * 10
+        length, around = max(length, around), min(length, around)
+        half = math.floor((length / 2 - 65) / 25) * 25.0  # the straight end of each template
+        if half <= 0 or length / 2 - half > 125 or around > 110:
+            raise ValueError(f"Tube flat of {length:.1f} x {around:.1f} mm does not fit this layout")
+        overview_scale = min(0.2, 300 / length)
+        self.add_base_view(flat_path, 210, 82, overview_scale, "front", flat_pattern=True)
+        overview = sheet.DrawingViews.Item(1)
+        tg = self._tg()
+        centers = {}
+        for side, x, name in ((-1, 90, "T1"), (1, 330, "T2")):
+            view = sheet.DrawingViews.AddDetailView(
+                overview, tg.CreatePoint2d(x / 10, 20.5), self._style("from_base"), False,
+                self._view_point(overview, side * half, -around / 2 - 8),
+                self._view_point(overview, side * (length / 2 + 8), around / 2 + 8),
+                None, 1.0, False, name, False)
+            self._hide_inner_edges(view)
+            b = self._bounds(self._view_polylines(view))
+            c = view.Position
+            view.Position = tg.CreatePoint2d(c.X + (x - (b[0] + b[2]) / 2) / 10,
+                                             c.Y + (205 - (b[1] + b[3]) / 2) / 10)
+            centers[side] = self._bounds(self._view_polylines(view))
+
+        # helper lines live on the sheet: axis and straight end of each template, check line
+        sketch = sheet.Sketches.Add()
+        sketch.Name = "Notch templates"
+        sketch.Edit()
+        try:
+            def line(x1, y1, x2, y2):
+                return sketch.SketchLines.AddByTwoPoints(
+                    sketch.SheetToSketchSpace(tg.CreatePoint2d(x1 / 10, y1 / 10)),
+                    sketch.SheetToSketchSpace(tg.CreatePoint2d(x2 / 10, y2 / 10)))
+            for side, (x1, y1, x2, y2) in centers.items():
+                y = (y1 + y2) / 2
+                line(x1, y, x2, y)
+                x = x1 if side > 0 else x2
+                line(x, y1, x, y2)
+            line(160, 212, 260, 212)
+            for x in (160, 260):
+                line(x, 209, x, 215)
+        finally:
+            sketch.ExitEdit()
+
+        marks = overview.Sketches.Add()
+        marks.Edit()
+        try:
+            ends = []
+            for side in (-1, 1):
+                a, b = (self._view_point(overview, side * half, k * around / 2) for k in (-1, 1))
+                ends.append(marks.SketchLines.AddByTwoPoints(
+                    marks.SheetToSketchSpace(a), marks.SheetToSketchSpace(b)))
+        finally:
+            marks.ExitEdit()
+        top = self._view_point(overview, 0, around / 2).Y + 1.0
+        gap = sheet.DrawingDimensions.GeneralDimensions.AddLinear(
+            tg.CreatePoint2d(21, top), *(sheet.CreateGeometryIntent(e) for e in ends), 60162)
+        gap.Precision = 1
+        self._tag_view(gap, overview.Name)
+        if abs(gap.ModelValue * 10 - 2 * half) > 0.05:
+            raise RuntimeError(f"Distance between the templates measured {gap.ModelValue * 10:.2f}, not {2 * half:g}")
+        self.add_overall_dimensions(overview.Name, "bottom")
+
+        for side, end, name in ((-1, left_end, "T1"), (1, right_end, "T2")):
+            x1, y1, x2, y2 = centers[side]
+            x = x1 + 6 if side > 0 else x2 - 48
+            self.add_note(f"{part} - {name}\n{end}\nSCALE 1:1", x, (y1 + y2) / 2 + 18)
+            self.add_note("THIS SIDE OUT", x, (y1 + y2) / 2 - 10)
+        self.add_note("OVERVIEW 1:5" if overview_scale == 0.2 else "OVERVIEW", 325, 84)
+        self.add_note("CHECK LINE 100 mm", 183, 221)
+        self.add_note(f"1. PRINT ON A3 AT 100 %, CHECK LINE = 100 mm\n"
+                      f"2. DRAW ONE STRAIGHT LINE ALONG THE TUBE\n"
+                      f"3. WRAP, CENTER LINES ON THAT LINE,\n"
+                      f"    STRAIGHT ENDS {2 * half:g} mm APART\n"
+                      f"4. CUT ALONG THE NOTCH", 24, 143)
+        return (f"Notch templates 1:1 of {length:.1f} x {around:.1f} mm: left {left_end}, right {right_end}, "
+                f"straight ends {2 * half:g} mm apart")
+
+    def add_line_diagram(self, blocks: list[dict], lines: list[dict], tolerance: str = "",
+                         style: str = "shaded") -> dict:
+        """Block diagram of brake, coolant or air lines (a P&ID): a box per destination with a
+        picture of its assembly inside, straight lines between the boxes, cut lengths beside them.
+
+        blocks: {"id", "label", "x", "y", "w", "h"} center and size in sheet mm, optional
+            "path" (model to show, fitted in the box), "orientation", "rotate",
+            "label_side" (bottom, top, right), "parts" ([[part, part number, quantity], ...]:
+            table of what the destination consists of, beside its box, under the label),
+            "table_side" (right, left, bottom), "table_widths" (three columns, mm).
+        lines: {"from", "to", "length"}, optional "at" (the x of a vertical or y of a
+            horizontal line; default the middle of the first box), "offset" (length text from
+            the line, default 12 mm, negative = left or below), "along" (0..1, where on the
+            line the text stands, default 0.5)."""
+        doc = self.active_drawing()
+        sheet, tg = doc.ActiveSheet, self._tg()
+        boxes = {}
+        for b in blocks:
+            if b["id"] in boxes:
+                raise ValueError(f"Block id {b['id']} is used twice")
+            x, y, w, h = (float(b[k]) for k in ("x", "y", "w", "h"))
+            boxes[b["id"]] = (x - w / 2, y - h / 2, x + w / 2, y + h / 2)
+        runs = []
+        for ln in lines:
+            p, q = boxes[ln["from"]], boxes[ln["to"]]
+            across = p[2] <= q[0] or q[2] <= p[0]
+            lo, hi = (1, 3) if across else (0, 2)
+            at = float(ln.get("at", (p[lo] + p[hi]) / 2))
+            if not (p[lo] < at < p[hi] and q[lo] < at < q[hi]):
+                raise ValueError(f"A straight line at {at:g} does not reach from {ln['from']} to "
+                                 f"{ln['to']}; move a box or give another 'at'")
+            if across:
+                ends = (p[2], q[0]) if p[2] <= q[0] else (q[2], p[0])
+                runs.append((ln, True, (ends[0], at), (ends[1], at)))
+            else:
+                ends = (p[3], q[1]) if p[3] <= q[1] else (q[3], p[1])
+                runs.append((ln, False, (at, ends[0]), (at, ends[1])))
+
+        views = {}
+        for b in blocks:
+            if not b.get("path"):
+                continue
+            x, y, w, h = (float(b[k]) for k in ("x", "y", "w", "h"))
+            first = self.add_base_view(b["path"], x, y, float(b.get("scale", 0.05)),
+                                       b.get("orientation", "top"), style, rotate=float(b.get("rotate", 0)))
+            view = self._view(re.search(r"Base view (\S+):", first).group(1))
+            r = self._view_rect(view)
+            fit = view.Scale * min((w - 4) / (r[2] - r[0]), (h - 4) / (r[3] - r[1]))
+            nice = [n * d for n in (1.0, 0.1, 0.01) for d in (5, 2, 1, 0.5, 0.4, 1 / 3, 0.25, 0.2, 0.125)]
+            view.Scale = max((n for n in nice if n <= fit), default=fit)  # the title block prints it
+            r, c = self._view_rect(view), view.Position
+            view.Position = tg.CreatePoint2d(c.X + (x - (r[0] + r[2]) / 2) / 10,
+                                             c.Y + (y - (r[1] + r[3]) / 2) / 10)
+            views[b["id"]] = view.Name
+
+        sketch = sheet.Sketches.Add()
+        sketch.Name = "Line diagram"
+        sketch.Edit()
+        try:
+            def line(x1, y1, x2, y2, weight=0.05):
+                new = sketch.SketchLines.AddByTwoPoints(
+                    sketch.SheetToSketchSpace(tg.CreatePoint2d(x1 / 10, y1 / 10)),
+                    sketch.SheetToSketchSpace(tg.CreatePoint2d(x2 / 10, y2 / 10)))
+                new.LineWeight = weight
+                return new
+            edges = {}
+            for key, (x1, y1, x2, y2) in boxes.items():
+                edges[key] = {"bottom": line(x1, y1, x2, y1), "right": line(x2, y1, x2, y2),
+                              "top": line(x2, y2, x1, y2), "left": line(x1, y2, x1, y1)}
+            for _, _, a, b in runs:
+                line(*a, *b)
+        finally:
+            sketch.ExitEdit()
+
+        for b in blocks:
+            x1, y1, x2, y2 = boxes[b["id"]]
+            if b.get("parts"):
+                self.add_table(["PART", "PART NO.", "QTY"], b["parts"], 200, 200,
+                               b.get("table_widths", [48, 22, 14]), b.get("label", ""))
+                table = sheet.CustomTables.Item(sheet.CustomTables.Count)
+                table.HeadingPlacement = 46337  # top: the title names the box beside it
+                r = self._rect(table)
+                w, h = r[2] - r[0], r[3] - r[1]
+                left, top = {"right": (x2 + 4, (y1 + y2 + h) / 2), "left": (x1 - 4 - w, (y1 + y2 + h) / 2),
+                             "bottom": (x1, y1 - 4)}[b.get("table_side", "right")]
+                table.Position = self._sheet_point(left, top)
+                continue
+            if not b.get("label"):
+                continue
+            side = b.get("label_side", "bottom")
+            rows = b["label"].count("\n") + 1
+            spot = {"bottom": (x1, y1 - 2), "top": (x1, y2 + 1 + 5.5 * rows), "right": (x2 + 2, y2)}[side]
+            self.add_note(b["label"], *spot)
+        for ln, across, a, b in runs:
+            if not ln.get("length"):
+                continue
+            offset = float(ln.get("offset", 12))
+            forward = boxes[ln["from"]][0 if across else 1] < boxes[ln["to"]][0 if across else 1]
+            low, high = (ln["from"], ln["to"]) if forward else (ln["to"], ln["from"])
+            sides = ("right", "left") if across else ("top", "bottom")
+            part = float(ln.get("along", 0.5))
+            middle = ((a[0] + part * (b[0] - a[0]), a[1] + offset) if across
+                      else (a[0] + offset, a[1] + part * (b[1] - a[1])))
+            dimension = sheet.DrawingDimensions.GeneralDimensions.AddLinear(
+                self._sheet_point(*middle), sheet.CreateGeometryIntent(edges[low][sides[0]]),
+                sheet.CreateGeometryIntent(edges[high][sides[1]]), 60162 if across else 60163)
+            # The diagram is not to size: the dimension carries the cut length as text.
+            dimension.HideValue = True
+            dimension.Text.FormattedText = str(ln["length"]) + (f" {tolerance}" if tolerance else "")
+        return {"views": views, "lines": len(runs), "problems": self.list_views()["problems"]}
 
     def _annotation_boxes(self, sheet):
         """View labels, plus estimated boxes for section line and detail fence labels.
@@ -1971,8 +2225,9 @@ class InventorConnection:
         return (f"Retrieved {len(new)} dimension(s) in {v.Name}: {values}; "
                 f"{moved} text move(s) to clear overlaps; remaining text overlaps: {clashes or 'none'}")
 
-    def add_centerlines(self, view: str) -> str:
-        """Automated centerlines and center marks, then every cylinder axis drawn full length."""
+    def add_centerlines(self, view: str, circles_only: bool = False) -> str:
+        """Automated centerlines and center marks, then every cylinder axis drawn full length.
+        circles_only drops those on arcs (rounded pocket corners); toothed parts do so anyway."""
         doc = self.active_drawing()
         sheet = doc.ActiveSheet
         v = self._view(view)
@@ -1986,10 +2241,63 @@ class InventorConnection:
         extended, added = self._complete_axes(sheet, v, overshoot)
         bolt_circles = self._bolt_circles(sheet, v)
         marked = self._extend_centermarks(sheet, v, overshoot)
+        if sheet.Centerlines.Count - lines + sheet.Centermarks.Count - marks > 24 or circles_only or self._is_toothed(v):
+            dropped = self._prune_arc_axes(sheet, v, lines, marks)
+            if dropped:
+                return (f"Centerlines on {v.Name}: {sheet.Centerlines.Count - lines} centerline(s) and "
+                        f"{sheet.Centermarks.Count - marks} centermark(s) kept, on full circles only; "
+                        f"{dropped} on tooth flanks and other arcs dropped")
         return (f"Centerlines on {v.Name}: +{sheet.Centerlines.Count - lines} centerline(s), "
                 f"+{sheet.Centermarks.Count - marks} centermark(s); {extended} axis line(s) "
                 f"stretched and {added} added to span their cylinders + {overshoot:g} mm; "
                 f"{bolt_circles} bolt circle(s) added; {marked} center mark(s) run past their circle")
+
+    @staticmethod
+    def _is_toothed(view) -> bool:
+        """Part with so many cylinder faces that they are teeth, not holes."""
+        comp = view.ReferencedDocumentDescriptor.ReferencedDocument.ComponentDefinition
+        if not hasattr(comp, "Features"):
+            return False
+        return sum(1 for b in range(1, comp.SurfaceBodies.Count + 1)
+                   for face in comp.SurfaceBodies.Item(b).Faces if face.SurfaceType == 5891) > 60
+
+    def _prune_arc_axes(self, sheet, view, lines: int, marks: int) -> int:
+        """Drop center marks and axis lines of arcs (teeth, splines), which bury the view;
+        keep those on the axis of a cylinder with a full circular edge. lines and marks:
+        how many the sheet had before; those stay."""
+        comp = view.ReferencedDocumentDescriptor.ReferencedDocument.ComponentDefinition
+        if not hasattr(comp, "Features"):
+            return 0  # an assembly
+        points = []
+        for b in range(1, comp.SurfaceBodies.Count + 1):
+            for edge in comp.SurfaceBodies.Item(b).Edges:
+                # Some tooth arcs also report as kCircleCurve; a full circle starts where it stops.
+                if edge.GeometryType == 5124 and edge.StartVertex.Point.IsEqualTo(edge.StopVertex.Point, 1e-4):
+                    p = view.ModelToSheetSpace(edge.Geometry.Center)
+                    points.append((p.X, p.Y))
+        if not points:
+            return 0
+        near, dropped = 0.01, 0
+        for mark in [sheet.Centermarks.Item(i) for i in range(marks + 1, sheet.Centermarks.Count + 1)]:
+            p = mark.Position
+            if not any(math.hypot(p.X - x, p.Y - y) < near for x, y in points):
+                mark.Delete()
+                dropped += 1
+        for line in [sheet.Centerlines.Item(i) for i in range(lines + 1, sheet.Centerlines.Count + 1)]:
+            try:
+                g = line.Geometry
+                (ax, ay), (bx, by) = ((g.StartPoint.X, g.StartPoint.Y), (g.EndPoint.X, g.EndPoint.Y))
+            except Exception:  # a bolt circle, or the same through tooth flanks
+                if not any(abs(math.hypot(x - g.Center.X, y - g.Center.Y) - g.Radius) < near for x, y in points):
+                    line.Delete()
+                    dropped += 1
+                continue
+            length = math.hypot(bx - ax, by - ay)
+            if length and not any(
+                    abs((bx - ax) * (y - ay) - (by - ay) * (x - ax)) / length < near for x, y in points):
+                line.Delete()
+                dropped += 1
+        return dropped
 
     def _bolt_circles(self, sheet, view) -> int:
         """Pitch circle through three or more equal holes spaced evenly around a circle centre.
@@ -2186,12 +2494,42 @@ class InventorConnection:
         curve, miss, _ = self._closest_on_curve(view, x, y, circular)
         return curve, miss
 
+    _CACHE_CURVES_FROM = 300  # below this many curves the boxes cost more than they save
+
+    def _curves_by_distance(self, view, curves, p) -> list[tuple]:
+        """(least possible distance in cm, index) of a view's curves, nearest first. An
+        assembly view has thousands of curves and every one costs COM calls, so their boxes
+        are read once per view and only the curves near the point are measured."""
+        count = curves.Count
+        if count < self._CACHE_CURVES_FROM:
+            return [(0.0, i) for i in range(1, count + 1)]
+        key = (view.Parent.Parent.InternalName, view.Parent.Name, view.Name, count, view.Scale,
+               view.Center.X, view.Center.Y, view.Rotation)
+        cache = self.__dict__.setdefault("_curve_boxes", {})
+        if key not in cache:
+            boxes = []
+            for i in range(1, count + 1):
+                try:
+                    r = curves.Item(i).Evaluator2D.RangeBox
+                    lo, hi = r.MinPoint, r.MaxPoint
+                    boxes.append((lo.X, lo.Y, hi.X, hi.Y))
+                except Exception:
+                    boxes.append(None)  # unknown extent: always measured
+            if len(cache) > 20:
+                cache.clear()
+            cache[key] = boxes
+        return sorted((0.0 if b is None else math.hypot(max(b[0] - p.X, 0, p.X - b[2]),
+                                                        max(b[1] - p.Y, 0, p.Y - b[3])), i)
+                      for i, b in enumerate(cache[key], 1))
+
     def _closest_on_curve(self, view, x: float, y: float, circular: bool = False):
         """(curve, distance in model mm, closest point on it as a sheet Point2d)."""
         p = self._view_point(view, x, y)
         best, best_d, best_pt = None, None, None
         curves = view.DrawingCurves  # property get; calling it fails under late binding
-        for i in range(1, curves.Count + 1):
+        for near, i in self._curves_by_distance(view, curves, p):
+            if best_d is not None and near > best_d:
+                break
             curve = curves.Item(i)
             try:
                 segments = curve.Segments
@@ -2221,6 +2559,15 @@ class InventorConnection:
                     n = (dx * dx + dy * dy) ** 0.5 or 1e-12
                     d = abs(n - radius)
                     foot = (center.X + radius * dx / n, center.Y + radius * dy / n)
+                    sweep = getattr(g, "SweepAngle", None)
+                    if sweep is not None and abs(sweep) < 2 * math.pi - 1e-6:
+                        # An arc is only as long as it is drawn: gear teeth have dozens whose
+                        # full circles pass closer to the point than the hole that is meant.
+                        along = (math.atan2(dy, dx) - g.StartAngle) * (1 if sweep > 0 else -1)
+                        if along % (2 * math.pi) > abs(sweep) + 1e-6:
+                            foot = min(((q.X, q.Y) for q in (g.StartPoint, g.EndPoint)),
+                                       key=lambda q: math.dist(q, (p.X, p.Y)))
+                            d = math.dist(foot, (p.X, p.Y))
                     is_circle = True
                 except Exception:
                     try:
@@ -2323,20 +2670,25 @@ class InventorConnection:
     def add_dimension(self, view: str, kind: str, x1: float, y1: float,
                       x2: float | None = None, y2: float | None = None,
                       text_x: float = 0, text_y: float = 0, prefix: str = "",
-                      vertex_x: float = 0, vertex_y: float = 0, suffix: str = "") -> str:
+                      vertex_x: float = 0, vertex_y: float = 0, suffix: str = "",
+                      corners: bool = False, decimals: int = -1) -> str:
         """kind: diameter / radius (curve nearest x1,y1); horizontal / vertical / aligned
         (between the curves nearest x1,y1 and x2,y2); angle (between the centers of the
         circles nearest x1,y1 and x2,y2, seen from the center of the circle nearest
         vertex_x,vertex_y, e.g. two bolt holes around the bore; without x2,y2 the angle is
         from the horizontal axis through the vertex, on its right, to the hole). All points in model mm from
         the view center. prefix goes before the value, e.g. "Ø" for a diameter in a side
-        view; suffix after it, "\\n" for a new line, e.g. " THRU\\nON PCD 76, EQ SP"."""
+        view; suffix after it, "\\n" for a new line, e.g. " THRU\\nON PCD 76, EQ SP".
+        corners: a linear dimension runs between the curve end points nearest the two points
+        instead of between the curves (the tip of a coped tube end).
+        decimals: most decimals to show; -1 shows what the value needs, up to two."""
         sheet = self.active_drawing().ActiveSheet
         v = self._view(view)
         dims = sheet.DrawingDimensions.GeneralDimensions
         text = self._view_point(v, text_x, text_y)
         kind = kind.lower()
         if kind in ("diameter", "radius"):
+            prefix = prefix.rstrip("Øø⌀")  # Inventor writes the symbol itself
             curve, miss = self._nearest_curve(v, x1, y1, circular=True)
             if miss > 1.5:
                 # Without this check the nearest arc anywhere was taken: an R5 window corner
@@ -2378,7 +2730,9 @@ class InventorConnection:
         elif kind in ("horizontal", "vertical", "aligned"):
             if x2 is None or y2 is None:
                 raise ValueError(f"A {kind} dimension needs x2 and y2")
-            picks = [self._linear_pick(sheet, v, x, y) for x, y in ((x1, y1), (x2, y2))]
+            pick = (lambda x, y: self._corner_pick(v, x, y)) if corners else (
+                lambda x, y: self._linear_pick(sheet, v, x, y))
+            picks = [pick(x, y) for x, y in ((x1, y1), (x2, y2))]
             (c1, m1, f1, axis1), (c2, m2, f2, axis2) = picks
             miss = max(m1, m2)
             dim_type = {"aligned": 60161, "horizontal": 60162, "vertical": 60163}[kind]
@@ -2389,7 +2743,16 @@ class InventorConnection:
                 if getattr(curve, "CurveType", None) == 5124:  # kCircleCurve; centerlines have none
                     return sheet.CreateGeometryIntent(curve, 57860)
                 return sheet.CreateGeometryIntent(curve)
-            if self._same_curve(c1, c2):
+            if corners:
+                dim = dims.AddLinear(text, sheet.CreateGeometryIntent(c1, f1),
+                                     sheet.CreateGeometryIntent(c2, f2), dim_type)
+                dx, dy = abs(f1.X - f2.X), abs(f1.Y - f2.Y)
+                want = {"horizontal": dx, "vertical": dy, "aligned": math.hypot(dx, dy)}[kind] * 10 / v.Scale
+                got = dim.ModelValue * 10
+                if abs(got - want) > max(0.05, 0.0005 * want):
+                    dim.Delete()
+                    raise ValueError(f"Inventor measured {got:.2f} between these corners, {want:.2f} apart")
+            elif self._same_curve(c1, c2):
                 # Both points on one line: the length of that line (e.g. a top edge).
                 dim = dims.AddLinear(text, intent(c1), pythoncom.Missing, dim_type)
             else:
@@ -2415,7 +2778,9 @@ class InventorConnection:
         else:
             raise ValueError("kind must be diameter, radius, pcd, angle, line_angle, horizontal, "
                              "vertical or aligned")
-        if kind not in ("angle", "line_angle"):
+        if decimals >= 0:
+            dim.Precision = decimals
+        elif kind not in ("angle", "line_angle"):
             self._fit_precision(dim)
         if prefix or suffix:
             tail = suffix.replace("\n", "<Br/>")
@@ -2439,6 +2804,114 @@ class InventorConnection:
             c = curve.CenterPoint
             foot = self._tg().CreatePoint2d(c.X, c.Y)
         return curve, miss, foot, False
+
+    def add_overall_dimensions(self, view: str, sides: str = "bottom,right", gap: float = 12,
+                               decimals: int = 1) -> str:
+        """Overall width and height of what a view shows, measured at the outermost points of
+        its curves, also where those lie on a bend or a coped end. sides: where the dimension
+        lines go, "bottom" or "top" for the width, "left" or "right" for the height. The
+        dimensions do not follow a changed model: call again to replace those on the same sides."""
+        sheet = self.active_drawing().ActiveSheet
+        v = self._view(view)
+        wanted = [s.strip().lower() for s in sides.split(",") if s.strip()]
+        if not wanted or set(wanted) - {"bottom", "top", "left", "right"}:
+            raise ValueError('sides takes "bottom", "top", "left" and "right"')
+        extremes = {}  # side -> (coordinate, curve, point)
+        curves = v.DrawingCurves
+        for i in range(1, curves.Count + 1):
+            curve = curves.Item(i)
+            try:
+                if curve.ModelGeometry.Type == 83896064:  # kSketchLineObject, e.g. earlier ticks
+                    continue
+            except Exception:
+                pass
+            try:
+                ev = curve.Evaluator2D
+                lo, hi = ev.GetParamExtents()[-2:]
+                n = 60
+                got = ev.GetPointAtParam([lo + (hi - lo) * k / n for k in range(n + 1)], [0.0] * (2 * n + 2))
+                xy = next(p for p in got if isinstance(p, (tuple, list)) and len(p) == 2 * n + 2)
+            except Exception:
+                continue  # weld curves raise E_NOTIMPL
+            for k in range(n + 1):
+                x, y = xy[2 * k], xy[2 * k + 1]
+                for side, value in (("left", -x), ("right", x), ("bottom", -y), ("top", y)):
+                    if side not in extremes or value > extremes[side][0] + 1e-7:
+                        extremes[side] = (value, curve, (x, y))
+        if len(extremes) < 4:
+            raise ValueError(f"No measurable curves in {v.Name}")
+        left, right = -extremes["left"][0], extremes["right"][0]
+        bottom, top = -extremes["bottom"][0], extremes["top"][0]
+        tg = self._tg()
+
+        general = sheet.DrawingDimensions.GeneralDimensions
+        for i in range(general.Count, 0, -1):
+            tags = general.Item(i).AttributeSets
+            if tags.NameIsUsed("mcpOverall") and tags.Item("mcpOverall").Item("place").Value in [
+                    f"{v.Name} {side}" for side in wanted]:
+                general.Item(i).Delete()
+        for i in range(v.Sketches.Count, 0, -1):
+            if v.Sketches.Item(i).Name in [f"Overall {v.Name} {side}" for side in wanted]:
+                v.Sketches.Item(i).Delete()
+
+        out = []
+        for side in wanted:
+            if side in ("bottom", "top"):
+                y = bottom - gap / 10 if side == "bottom" else top + gap / 10
+                text, ends, code, want = ((left + right) / 2, y), ("left", "right"), 60162, right - left
+            else:
+                x = left - gap / 10 if side == "left" else right + gap / 10
+                text, ends, code, want = (x, (bottom + top) / 2), ("bottom", "top"), 60163, top - bottom
+            # A point intent inside an arc or spline is measured at the centre or an end of the
+            # curve, so the dimension hangs on a 0.3 mm tick drawn along the outline there.
+            sketch = v.Sketches.Add()
+            sketch.Name = f"Overall {v.Name} {side}"
+            sketch.Edit()
+            ticks = []
+            try:
+                for end in ends:
+                    x, y = extremes[end][2]
+                    dx, dy = (0, 0.015) if end in ("left", "right") else (0.015, 0)
+                    a, b = (sketch.SheetToSketchSpace(tg.CreatePoint2d(x + k * dx, y + k * dy)) for k in (-1, 1))
+                    ticks.append(sketch.SketchLines.AddByTwoPoints(a, b))
+            finally:
+                sketch.ExitEdit()
+            dim = general.AddLinear(tg.CreatePoint2d(*text), *(sheet.CreateGeometryIntent(t) for t in ticks), code)
+            want = want * 10 / v.Scale
+            if abs(dim.ModelValue * 10 - want) > max(0.2, 0.002 * want):
+                shown = dim.ModelValue * 10
+                dim.Delete()
+                sketch.Delete()
+                raise ValueError(f"Inventor measured {shown:.2f} where the view spans {want:.2f}; "
+                                 "place this one with add_dimension")
+            dim.Precision = decimals
+            self._tag_view(dim, v.Name)
+            dim.AttributeSets.Add("mcpOverall").Add("place", 14595, f"{v.Name} {side}")  # kStringType
+            out.append(f"{side}: {dim.Text.Text}")
+        return f"Overall dimensions of {v.Name}: " + ", ".join(out)
+
+    def _corner_pick(self, view, x: float, y: float):
+        """(curve, distance mm, end point, False) of the curve end nearest a model-mm point."""
+        p = self._view_point(view, x, y)
+        best = None
+        curves = view.DrawingCurves
+        for i in range(1, curves.Count + 1):
+            curve = curves.Item(i)
+            for end in ("StartPoint", "EndPoint"):
+                try:
+                    q = getattr(curve, end)
+                except Exception:
+                    continue  # weld curves raise E_NOTIMPL
+                if q is None:
+                    continue
+                d = ((q.X - p.X) ** 2 + (q.Y - p.Y) ** 2) ** 0.5
+                # A straight line wins a tie: Inventor may measure an arc from its other end.
+                rank = d + (0 if curve.CurveType == 5123 else 1e-3)
+                if best is None or rank < best[3]:
+                    best = (curve, d, q, rank)
+        if best is None:
+            raise ValueError(f"No curve ends in {view.Name}")
+        return best[0], best[1] * 10 / view.Scale, best[2], False
 
     @staticmethod
     def _same_curve(a, b) -> bool:
@@ -3273,8 +3746,18 @@ class InventorConnection:
                 data.append(self._audit_sheet(doc.Sheets.Item(i), findings))
         finally:
             back.Activate()
+        # Pictures in a line diagram are not there to be measured.
+        diagrams = {sheet.Name for sheet in (doc.Sheets.Item(i) for i in range(1, doc.Sheets.Count + 1))
+                    if any(sheet.Sketches.Item(j).Name == "Line diagram" for j in range(1, sheet.Sketches.Count + 1))}
+        for d in data:
+            if d["sheet"] in diagrams:
+                d["extents"], d["openings"] = [], []
         texts = [t for d in data for t in d["texts"]]
-        sizes = self._printed_sizes(texts) + [(1, v) for d in data for v in d["values"]]
+        tables = [t for i in range(1, doc.Sheets.Count + 1) for t in self._data_tables(doc.Sheets.Item(i))]
+        # A data table gives sizes that no dimension on the views repeats.
+        sizes = (self._printed_sizes(texts) + [(1, v) for d in data for v in d["values"]]
+                 + [(1, v) for _, t, _ in tables for k, v in t.items() if k.endswith(("diameter", "length", "width"))])
+        tips = [t["tip_diameter"] for _, t, _ in tables if t.get("tip_diameter")]
 
         def add(level, severity, sheet, what, fix):
             findings.append({"level": level, "severity": severity, "sheet": sheet, "what": what, "fix": fix})
@@ -3285,10 +3768,13 @@ class InventorConnection:
                 if not any(abs(size - e[2]) <= max(0.5, 0.003 * size) for e in extents):
                     extents.append((d["sheet"], f"{name} ({axis})", size))
         for sheet, where, size in extents:
+            # Few teeth: the outline of a gear or sprocket is a little under its tip circle.
+            if any(0.9 * tip <= size <= tip + 0.1 for tip in tips):
+                continue
             if not any(abs(v - size) <= max(0.5, 0.003 * size) for _, v in sizes):
                 add("1 overall", "error", sheet, f"overall size {size:.1f} of {where} is not dimensioned",
                     "add the overall dimension, outermost on that side")
-        if not extents:
+        if not extents and len(diagrams) < len(data):
             add("1 overall", "warning", data[0]["sheet"], "no orthographic view to take overall sizes from",
                 "check overall sizes by eye")
 
@@ -3306,6 +3792,10 @@ class InventorConnection:
             elif count > 1 and max(max(printed), len(printed)) < count:
                 add("2 cost data", "warning", sheet, f"{view} shows {count} x Ø{size:.2f}, the text counts {max(printed)}",
                     f'write "{count} x" before the size, or check that some are not holes')
+
+        for i in range(1, doc.Sheets.Count + 1):
+            for what in self._table_conflicts(doc.Sheets.Item(i)):
+                add("2 cost data", "error", doc.Sheets.Item(i).Name, what, "ask for the value or correct the table")
 
         letters = {n for d in data for n in d["datums"]}
         for d in data:
@@ -3334,6 +3824,12 @@ class InventorConnection:
             ],
         }
 
+    @staticmethod
+    def _is_turned_copy(view) -> bool:
+        """A create_turned_copy view shows one slanted plane; its outline is no overall size."""
+        custom = view.ReferencedDocumentDescriptor.ReferencedDocument.PropertySets.Item(4)
+        return any(custom.Item(i).Name == "TurnedCopy" for i in range(1, custom.Count + 1))
+
     def _audit_sheet(self, sheet, findings) -> dict:
         def add(level, severity, what, fix):
             findings.append({"level": level, "severity": severity, "sheet": sheet.Name, "what": what, "fix": fix})
@@ -3358,11 +3854,13 @@ class InventorConnection:
             if not self._is_orthographic(v):
                 continue
             b = self._bounds(curves[v.Name])
-            if b:
+            if b and not self._is_turned_copy(v):
                 result["extents"] += [(v.Name, "horizontal", (b[2] - b[0]) / v.Scale),
                                       (v.Name, "vertical", (b[3] - b[1]) / v.Scale)]
             tally = []
-            for h in found:
+            model = v.ReferencedDocumentDescriptor.ReferencedDocument
+            # Hole and tube sizes of an assembly belong on its part drawings.
+            for h in [] if model.DocumentType == 12291 else found:
                 same = next((t for t in tally if abs(t[0] - h["size"]) <= h["tol"]), None)
                 if same:
                     same[1] += 1
@@ -3607,6 +4105,13 @@ class InventorConnection:
         if sheet.TitleBlock is not None:
             tb = self._rect(sheet.TitleBlock)
             problems += [f"{n} overlaps the title block" for n, r in rects.items() if self._overlap(r, tb)]
+        for i in range(1, sheet.CustomTables.Count + 1):
+            table = sheet.CustomTables.Item(i)
+            r = self._rect(table)
+            name = f"table {table.Title}"
+            if r[0] < area[0] - 0.5 or r[1] < area[1] - 0.5 or r[2] > area[2] + 0.5 or r[3] > area[3] + 0.5:
+                problems.append(f"{name} leaves the border")
+            problems += [f"{name} overlaps {n}" for n, box in rects.items() if self._overlap(r, box)]
         boxes = self._text_boxes(sheet)
         problems += [f"{a} overlaps {b}" for a, b in self._clashes(boxes)]
         problems += [f"{name} sticks out of the border" for name, r in boxes
@@ -4087,6 +4592,696 @@ class InventorConnection:
         return (f"{'Shown' if visible else 'Hidden'} in {v.Name}: {', '.join(done)}; "
                 f"view now {self._fmt_rect(self._view_rect(v))}")
 
+    def merge_components(self, assembly_path: str, occurrences: list[str], save_path: str,
+                         part_number: str = "", description: str = "") -> str:
+        """One part from several components of an assembly, in their assembled place: a tube
+        modelled in pieces (straights and bends) that is bent from one length in reality."""
+        model = self._open_model(assembly_path)
+        if model.DocumentType != 12291:
+            raise ValueError(f"{model.DisplayName} is not an assembly")
+        components = {o.Name: o for o in self._components(model.ComponentDefinition)}
+        missing = [n for n in occurrences if n not in components]
+        if missing or len(occurrences) < 1:
+            raise ValueError(f"No components named {missing}")
+        path = os.path.abspath(save_path)
+        helper = os.path.splitext(path)[0] + "_merge_source.iam"
+        if os.path.exists(path) or os.path.exists(helper):
+            raise ValueError(f"{path} (or its helper {helper}) exists already")
+        files = self.app.FileManager
+        with self._silent():
+            source = self.app.Documents.Add(12291, files.GetTemplateFile(12291), False)
+            for name in occurrences:
+                o = components[name]
+                source.ComponentDefinition.Occurrences.Add(
+                    o.ReferencedDocumentDescriptor.FullDocumentName, o.Transformation)
+            source.SaveAs(helper, False)
+            part = self.app.Documents.Add(12290, files.GetTemplateFile(12290), False)
+            derived = part.ComponentDefinition.ReferenceComponents.DerivedAssemblyComponents
+            derived.Add(derived.CreateDefinition(helper)).BreakLinkToFile()
+            for name, value in (("Part Number", part_number), ("Description", description)):
+                if value:
+                    part.PropertySets.Item(3).Item(name).Value = value
+            part.SaveAs(path, False)
+            source.Close(True)
+        os.remove(helper)
+        bodies = part.ComponentDefinition.SurfaceBodies.Count
+        warn = "" if bodies == 1 else f"; WARNING {bodies} separate bodies: the pieces do not all touch"
+        return f"Merged {len(occurrences)} components into {path}{warn}"
+
+    def create_tube_flat_pattern(self, model_path: str, save_path: str, seam: float | None = None) -> str:
+        """Copy of a straight round tube as a sheet metal part with a flat pattern, coped ends
+        included: the wrap-around template, true size on the outside of the tube.
+
+        A closed tube does not unfold: Inventor then flattens only the end cuts, and a Rip
+        feature reports success without opening a coped tube. So the copy gets a 0.01 mm slit
+        along its length first. K-factor 1 keeps the outside circumference. seam: degrees
+        around the tube for the slit; default is its shortest line, so the straight edge of
+        the flat pattern is that length."""
+        model = self._open_model(model_path)
+        bodies = model.ComponentDefinition.SurfaceBodies
+        cylinders = []
+        for b in range(1, bodies.Count + 1):
+            faces = bodies.Item(b).Faces
+            for i in range(1, faces.Count + 1):
+                f = faces.Item(i)
+                if f.SurfaceType == 5891:  # kCylinderSurface
+                    cylinders.append((f.Evaluator.Area, f))
+        if not cylinders:
+            raise ValueError(f"{model.DisplayName} has no cylindrical face")
+        wall = max(cylinders, key=lambda c: c[0])[1]  # the outside: largest radius, same length
+        g = wall.Geometry
+        radius = g.Radius
+        origin = (g.BasePoint.X, g.BasePoint.Y, g.BasePoint.Z)
+        axis = (g.AxisVector.X, g.AxisVector.Y, g.AxisVector.Z)
+
+        def dot(a, b):
+            return sum(p * q for p, q in zip(a, b))
+
+        def cross(a, b):
+            return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+        inner = 0.0
+        for area, f in cylinders:
+            c = f.Geometry
+            d = (c.AxisVector.X, c.AxisVector.Y, c.AxisVector.Z)
+            off = tuple(p - q for p, q in zip((c.BasePoint.X, c.BasePoint.Y, c.BasePoint.Z), origin))
+            if (abs(dot(d, axis)) > 0.999999 and math.dist(cross(off, axis), (0, 0, 0)) < 1e-3
+                    and c.Radius < radius - 1e-4):
+                inner = max(inner, c.Radius)
+        if not inner:
+            raise ValueError(f"{model.DisplayName}: no bore along the longest cylinder, not a tube")
+        if wall.EdgeLoops.Count != 2:
+            raise ValueError(f"The tube wall has {wall.EdgeLoops.Count} edge loops, not 2 ends: bent "
+                             "tubes and tubes with holes in the wall cannot be unrolled here")
+        ref = min(((1, 0, 0), (0, 1, 0), (0, 0, 1)), key=lambda v: abs(dot(v, axis)))
+        u = cross(axis, ref)
+        size = math.dist(u, (0, 0, 0))
+        u = tuple(c / size for c in u)
+        w = cross(axis, u)
+
+        def end_curve(loop):
+            """[(angle 0..2pi, height)] around one tube end, sorted by angle."""
+            points = []
+            for i in range(1, loop.Edges.Count + 1):
+                ev = loop.Edges.Item(i).Evaluator
+                lo, hi = ev.GetParamExtents()[-2:]
+                n = 240
+                got = ev.GetPointAtParam([lo + (hi - lo) * k / n for k in range(n + 1)], [0.0] * (3 * n + 3))
+                xyz = next(p for p in got if isinstance(p, (tuple, list)) and len(p) == 3 * n + 3)
+                for k in range(n + 1):
+                    d = tuple(xyz[3 * k + r] - origin[r] for r in range(3))
+                    points.append((math.atan2(dot(d, w), dot(d, u)) % (2 * math.pi), dot(d, axis)))
+            return sorted(points)
+
+        def height(curve, angle):
+            angle %= 2 * math.pi
+            for (a0, h0), (a1, h1) in zip([(curve[-1][0] - 2 * math.pi, curve[-1][1])] + curve,
+                                          curve + [(curve[0][0] + 2 * math.pi, curve[0][1])]):
+                if a0 <= angle <= a1:
+                    return h0 if a1 - a0 < 1e-9 else h0 + (h1 - h0) * (angle - a0) / (a1 - a0)
+            return curve[0][1]
+
+        ends = sorted((end_curve(wall.EdgeLoops.Item(i)) for i in (1, 2)),
+                      key=lambda c: sum(h for _, h in c) / len(c))
+        if seam is None:
+            seam = min(range(360), key=lambda d: height(ends[1], math.radians(d)) - height(ends[0], math.radians(d)))
+        path = os.path.abspath(save_path)
+        if os.path.normcase(path) == os.path.normcase(model.FullFileName):
+            raise ValueError("save_path must differ from the tube itself")
+        with self._silent():
+            model.SaveAs(path, True)  # a copy; the tube stays as it is
+        flat = self.app.Documents.Open(path, True)
+        flat.SubType = "{9C464203-9BAE-11D3-8BAD-0060B0CE6BB4}"  # sheet metal
+        definition = flat.ComponentDefinition
+        definition.UseSheetMetalStyleThickness = False
+        definition.Thickness.Value = radius - inner
+        methods = definition.UnfoldMethods
+        for i in range(1, methods.Count + 1):
+            if methods.Item(i).UnfoldMethodType == 28673:  # linear, K-factor
+                methods.Item(i).kFactor = "1"
+        tg = self._tg()
+        plane = definition.WorkPlanes.AddFixed(
+            tg.CreatePoint(*origin), tg.CreateUnitVector(*u), tg.CreateUnitVector(*w))
+        plane.Visible = False
+        sketch = definition.Sketches.Add(plane)
+        a = math.radians(seam)
+        out = tuple(math.cos(a) * p + math.sin(a) * q for p, q in zip(u, w))
+        side = tuple(math.cos(a) * q - math.sin(a) * p for p, q in zip(u, w))
+        corners = []
+        for r, t in ((inner / 2, -5e-4), (radius * 1.2, -5e-4), (radius * 1.2, 5e-4), (inner / 2, 5e-4)):
+            corners.append(sketch.SketchPoints.Add(sketch.ModelToSketchSpace(
+                tg.CreatePoint(*(o + r * p + t * q for o, p, q in zip(origin, out, side)))), False))
+        for p, q in zip(corners, corners[1:] + corners[:1]):
+            sketch.SketchLines.AddByTwoPoints(p, q)
+        extrudes = definition.Features.ExtrudeFeatures
+        slit = extrudes.CreateExtrudeDefinition(sketch.Profiles.AddForSolid(), 20482)  # cut
+        slit.SetThroughAllExtent(20995)  # both directions
+        extrudes.Add(slit)
+        faces = [definition.SurfaceBodies.Item(1).Faces.Item(i)
+                 for i in range(1, definition.SurfaceBodies.Item(1).Faces.Count + 1)]
+        base = max((f for f in faces if f.SurfaceType == 5891 and abs(f.Geometry.Radius - radius) < 1e-4),
+                   key=lambda f: f.Evaluator.Area)
+        definition.Unfold2(base)
+        pattern = definition.FlatPattern
+        length, width = pattern.Length * 10, pattern.Width * 10
+        pattern.ExitEdit()
+        # The unrolled tube must be as long as the tube and as wide as its circumference.
+        want = (max(h for _, h in ends[1]) - min(h for _, h in ends[0])) * 10
+        around = 2 * math.pi * radius * 10
+        if abs(max(length, width) - want) > 0.1 or abs(min(length, width) - around) > 0.1:
+            raise RuntimeError(f"Flat pattern {length:.1f} x {width:.1f} does not match the tube: "
+                               f"{want:.1f} long, {around:.1f} around. Do not draw it")
+        with self._silent():
+            flat.Save2(True)
+        shortest = (height(ends[1], a) - height(ends[0], a)) * 10
+        return (f"Flat pattern saved in {path}: Ø{radius * 20:.2f} x {(radius - inner) * 10:.2f}, "
+                f"{want:.1f} overall x {around:.1f} around, {shortest:.1f} along the seam ({seam:.0f}°)")
+
+    def add_table(self, headers: list[str], rows: list[list[str]], x: float = 0, y: float = 0,
+                  widths: list[float] | None = None, title: str = "") -> str:
+        """Table of plain texts on the active sheet, e.g. weld number and length. (x, y) is
+        its top right corner; without it the table stands on the parts list, or else on the
+        title block, against the right border. widths in mm, one per column."""
+        if not headers or any(len(r) != len(headers) for r in rows):
+            raise ValueError("Every row needs one entry per header")
+        if widths and len(widths) != len(headers):
+            raise ValueError("widths needs one value per header")
+        sheet = self.active_drawing().ActiveSheet
+        # The optional contents and widths arguments fail through late binding (E_INVALIDARG),
+        # so the table is made empty and filled cell by cell.
+        tables = sheet.CustomTables
+        tables.Add(title or "TABLE", self._sheet_point(100, 200), len(headers), len(rows),
+                   [str(h) for h in headers])
+        table = tables.Item(tables.Count)
+        table.ShowTitle = bool(title)
+        placement = self._profile_of(self.active_drawing()).get("parts_list", {}).get("heading", "")
+        if placement in ("top", "bottom"):
+            table.HeadingPlacement = {"top": 46337, "bottom": 46338}[placement]
+        for j in range(1, len(headers) + 1):
+            column = table.Columns.Item(j)
+            column.Width = (widths[j - 1] if widths else 25) / 10.0
+        for i, row in enumerate(rows, 1):
+            for j, value in enumerate(row, 1):
+                table.Rows.Item(i).Item(j).Value = str(value)
+        r = self._rect(table)
+        if not (x or y):
+            area = self._drawing_area(sheet)
+            below = [self._rect(sheet.PartsLists.Item(i))[3] for i in range(1, sheet.PartsLists.Count + 1)]
+            if not below and sheet.TitleBlock is not None:
+                below = [self._rect(sheet.TitleBlock)[3]]
+            for i in range(1, tables.Count):  # tables already standing on the right border
+                other = self._rect(tables.Item(i))
+                if abs(other[2] - area[2]) < 1:
+                    below.append(other[3])
+            x, y = area[2], max(below or [area[1]]) + (r[3] - r[1])
+        table.Position = self._sheet_point(x - (r[2] - r[0]), y)
+        r = self._rect(table)
+        clashes = [v.Name for v in (sheet.DrawingViews.Item(i) for i in range(1, sheet.DrawingViews.Count + 1))
+                   if self._overlap(r, self._view_rect(v))]
+        return f"Table {self._fmt_rect(r)}" + (f"; overlaps view {', '.join(clashes)}" if clashes else "")
+
+    # Rows of add_data_table: key, printed name, unit.
+    _DATA_ROWS = {
+        "gear": ("GEAR DATA", [
+            ("teeth", "Number of Teeth", ""), ("module", "Module", "mm"),
+            ("pressure_angle", "Pressure Angle", "°"), ("helix_angle", "Helix Angle", "°"),
+            ("pitch_diameter", "Pitch Diameter", "mm"), ("tip_diameter", "Tip Diameter", "mm"),
+            ("root_diameter", "Root Diameter", "mm"), ("face_width", "Face Width", "mm"),
+            ("mating_teeth", "Teeth of Mating Gear", ""), ("center_distance", "Center Distance", "mm")]),
+        "sprocket": ("SPROCKET DATA", [
+            ("teeth", "Number of Teeth", ""), ("chain", "Chain", ""), ("chain_pitch", "Chain Pitch", "mm"),
+            ("roller_diameter", "Roller Diameter", "mm"), ("pitch_diameter", "Pitch Diameter", "mm"),
+            ("tip_diameter", "Tip Diameter", "mm"), ("root_diameter", "Root Diameter", "mm")]),
+        "spline": ("SPLINE DATA", [
+            ("teeth", "Number of Teeth", ""), ("standard", "Standard", ""), ("module", "Module", "mm"),
+            ("pressure_angle", "Pressure Angle", "°"), ("major_diameter", "Major Diameter", "mm"),
+            ("minor_diameter", "Minor Diameter", "mm"), ("length", "Spline Length", "mm")]),
+        "spring": ("SPRING DATA", [
+            ("wire_diameter", "Wire Diameter", "mm"), ("outer_diameter", "Outer Diameter", "mm"),
+            ("inner_diameter", "Inner Diameter", "mm"), ("mean_diameter", "Mean Diameter", "mm"),
+            ("pitch", "Pitch", "mm"), ("gap", "Gap", "mm"), ("free_length", "Free Length", "mm"),
+            ("active_coils", "Active Coils", ""), ("total_coils", "Total Coils", ""),
+            ("end_type", "End Type", ""), ("hand", "Hand", ""), ("rate", "Spring Rate", "N/mm")]),
+    }
+    _DATA_NEEDED = {
+        "gear": ("teeth", "module", "pressure_angle"), "sprocket": ("teeth", "chain", "chain_pitch", "roller_diameter"),
+        "spline": ("teeth", "major_diameter", "minor_diameter"),
+        "spring": ("wire_diameter", "outer_diameter", "free_length", "total_coils", "end_type"),
+    }
+
+    @staticmethod
+    def _derive_data(kind: str, v: dict) -> dict:
+        """Fill in what the given values fix by definition, without touching what is there."""
+        def put(key, *needs, f):
+            if v.get(key) is None and all(v.get(n) is not None for n in needs):
+                v[key] = f(*(v[n] for n in needs))
+        if kind == "gear" and not v.get("helix_angle"):
+            put("module", "pitch_diameter", "teeth", f=lambda d, z: d / z)
+            put("pitch_diameter", "module", "teeth", f=lambda m, z: m * z)
+        elif kind == "sprocket":
+            put("chain_pitch", "pitch_diameter", "teeth", f=lambda d, z: d * math.sin(math.pi / z))
+            put("pitch_diameter", "chain_pitch", "teeth", f=lambda p, z: p / math.sin(math.pi / z))
+            put("root_diameter", "pitch_diameter", "roller_diameter", f=lambda d, r: d - r)
+        elif kind == "spring":
+            put("outer_diameter", "mean_diameter", "wire_diameter", f=lambda d, w: d + w)
+            put("outer_diameter", "inner_diameter", "wire_diameter", f=lambda d, w: d + 2 * w)
+            put("inner_diameter", "outer_diameter", "wire_diameter", f=lambda d, w: d - 2 * w)
+            put("mean_diameter", "outer_diameter", "wire_diameter", f=lambda d, w: d - w)
+            put("gap", "pitch", "wire_diameter", f=lambda p, w: p - w)
+        return v
+
+    @staticmethod
+    def _data_conflicts(kind: str, v: dict) -> list[str]:
+        """Values that contradict each other by definition. Applies to finished tables too."""
+        out = []
+
+        def same(name, given, other, tol, why):
+            if given is not None and other is not None and abs(given - other) > tol:
+                out.append(f"{name} {given:g} but {why} = {other:.2f}")
+
+        def order(*keys):
+            have = [(k, v[k]) for k in keys if v.get(k) is not None]
+            for (a, x), (b, y) in zip(have, have[1:]):
+                if x <= y:
+                    out.append(f"{a} {x:g} is not larger than {b} {y:g}")
+        get = v.get
+        if kind == "gear":
+            if get("module") and get("teeth") and not get("helix_angle"):
+                same("pitch_diameter", get("pitch_diameter"), v["module"] * v["teeth"], 0.02, "module x teeth")
+            order("tip_diameter", "pitch_diameter", "root_diameter")
+        elif kind == "sprocket":
+            if get("chain_pitch") and get("teeth"):
+                same("pitch_diameter", get("pitch_diameter"),
+                     v["chain_pitch"] / math.sin(math.pi / v["teeth"]), 0.1, "chain pitch / sin(180°/teeth)")
+            order("tip_diameter", "pitch_diameter", "root_diameter")
+        elif kind == "spline":
+            order("major_diameter", "minor_diameter")
+        elif kind == "spring":
+            w = get("wire_diameter")
+            if w:
+                od = get("outer_diameter")
+                if od:
+                    same("inner_diameter", get("inner_diameter"), od - 2 * w, 0.05, "outer - 2 x wire")
+                    same("mean_diameter", get("mean_diameter"), od - w, 0.05, "outer - wire")
+                if get("pitch"):
+                    same("gap", get("gap"), v["pitch"] - w, 0.05, "pitch - wire")
+                    coils = get("active_coils") or get("total_coils")
+                    if coils and get("free_length"):
+                        # Ends add between nothing and three wires, whatever their type.
+                        low, high = v["pitch"] * coils - v["pitch"] / 2, v["pitch"] * coils + 3 * w + v["pitch"] / 2
+                        if not low <= v["free_length"] <= high:
+                            out.append(f"free_length {v['free_length']:g} but pitch x coils gives {low:.1f} to {high:.1f}")
+            if get("active_coils") and get("total_coils") and v["active_coils"] > v["total_coils"]:
+                out.append(f"active_coils {v['active_coils']:g} is more than total_coils {v['total_coils']:g}")
+        return out
+
+    def _tooth_rings(self, comp) -> list[dict]:
+        """Rings of equal, equally spaced cylinder faces: tooth tips, roots, roller seats. mm."""
+        groups, coaxial = {}, {}
+        for b in range(1, comp.SurfaceBodies.Count + 1):
+            for face in comp.SurfaceBodies.Item(b).Faces:
+                if face.SurfaceType != 5891:
+                    continue
+                g = face.Geometry
+                axis = (g.AxisVector.X, g.AxisVector.Y, g.AxisVector.Z)
+                k = max(range(3), key=lambda i: abs(axis[i]))
+                if abs(axis[k]) < 0.9999:
+                    continue
+                i, j = [n for n in range(3) if n != k]
+                base = (g.BasePoint.X * 10, g.BasePoint.Y * 10, g.BasePoint.Z * 10)
+                p = face.PointOnFace
+                on = (p.X * 10, p.Y * 10, p.Z * 10)
+                key = (k, round(g.Radius * 10, 2))
+                groups.setdefault(key, set()).add((round(base[i], 2), round(base[j], 2)))
+                coaxial.setdefault((*key, round(base[i], 2), round(base[j], 2)), []).append((on[i], on[j]))
+        rings = []
+        for (k, radius), axes in groups.items():
+            n = len(axes)
+            if n < 6:
+                continue
+            cx, cy = sum(a[0] for a in axes) / n, sum(a[1] for a in axes) / n
+            dist = [math.hypot(a[0] - cx, a[1] - cy) for a in axes]
+            if max(dist) - min(dist) < 0.05:
+                rings.append({"kind": "seats", "axis": k, "count": n, "radius": radius, "on": sum(dist) / n,
+                              "center": (cx, cy)})
+        for (k, radius, x, y), points in coaxial.items():
+            angles = []
+            for angle in sorted(math.atan2(q - y, p - x) for p, q in points):
+                if not angles or angle - angles[-1] > 0.05:  # one tooth can be split along its length
+                    angles.append(angle)
+            if len(angles) > 1 and angles[0] + 2 * math.pi - angles[-1] < 0.05:
+                angles.pop()
+            if len(angles) < 6:
+                continue
+            steps = [(b - a) % (2 * math.pi) for a, b in zip(angles, angles[1:] + angles[:1])]
+            step = 2 * math.pi / len(angles)
+            if all(abs(s - step) < 0.25 * step for s in steps):
+                rings.append({"kind": "arcs", "axis": k, "count": len(angles), "radius": radius, "center": (x, y)})
+        return rings
+
+    def _measure_data(self, comp, kind: str) -> dict:
+        if kind == "gear":
+            names = {}
+            for i in range(1, comp.Parameters.Count + 1):
+                par = comp.Parameters.Item(i)
+                if par.Name.startswith("da_"):
+                    names[par.Name] = par.Value
+            if "da_z" not in names:
+                raise ValueError("No Design Accelerator gear parameters (da_z, da_d ...) in this part; "
+                                 "pass teeth, module and the diameters in values")
+            v = {"teeth": round(names["da_z"]), "pitch_diameter": names["da_d"] * 10,
+                 "tip_diameter": names["da_da"] * 10, "root_diameter": names["da_df"] * 10,
+                 "face_width": names["da_b"] * 10, "mating_teeth": round(names["da_z2"]),
+                 "center_distance": names["da_aw"] * 10}
+            if abs(names.get("da_beta", 0)) > 1e-6:
+                v["helix_angle"] = math.degrees(names["da_beta"])
+            else:
+                angle = self._flank_angle(comp, v["pitch_diameter"] / 2, v["pitch_diameter"] / v["teeth"])
+                if angle:
+                    v["pressure_angle"] = angle
+            return v
+        if kind == "sprocket":
+            for ring in sorted(self._tooth_rings(comp), key=lambda r: -r["count"]):
+                if ring["kind"] != "seats":
+                    continue
+                pitch = 2 * ring["on"] * math.sin(math.pi / ring["count"])
+                if 0.28 < ring["radius"] / pitch < 0.36:
+                    i, j = [n for n in range(3) if n != ring["axis"]]
+                    tip = 0.0
+                    for b in range(1, comp.SurfaceBodies.Count + 1):
+                        for vertex in comp.SurfaceBodies.Item(b).Vertices:
+                            q = (vertex.Point.X * 10, vertex.Point.Y * 10, vertex.Point.Z * 10)
+                            tip = max(tip, math.hypot(q[i] - ring["center"][0], q[j] - ring["center"][1]))
+                    pitch = min((6.35, 8.0, 9.525, 12.7, 15.875, 19.05, 25.4), key=lambda s: abs(s - pitch)) \
+                        if any(abs(s - pitch) < 0.01 for s in (6.35, 8.0, 9.525, 12.7, 15.875, 19.05, 25.4)) else pitch
+                    return {"teeth": ring["count"], "chain_pitch": round(pitch, 3),
+                            "pitch_diameter": 2 * ring["on"], "tip_diameter": 2 * tip,
+                            "root_diameter": 2 * (ring["on"] - ring["radius"])}
+            raise ValueError("No ring of roller seats found; pass teeth, chain_pitch and roller_diameter in values")
+        if kind == "spline":
+            arcs = [r for r in self._tooth_rings(comp) if r["kind"] == "arcs"]
+            pairs = [(a, b) for a in arcs for b in arcs
+                     if a["count"] == b["count"] and a["axis"] == b["axis"] and a["center"] == b["center"]
+                     and 1.02 < a["radius"] / b["radius"] < 1.3]
+            if not pairs:
+                raise ValueError("No spline found (two rings of equal arcs on one axis); pass the data in values")
+            found = {(a["count"], a["radius"], b["radius"]) for a, b in pairs}
+            if len(found) > 1:
+                raise ValueError("More than one toothed ring (teeth, major, minor radius): "
+                                 f"{sorted(found)}; pass the one you mean in values")
+            count, major, minor = found.pop()
+            return {"teeth": count, "major_diameter": 2 * major, "minor_diameter": 2 * minor}
+        coils = comp.Features.CoilFeatures
+        if coils.Count != 1:
+            return self._measure_spring_solid(comp)
+        coil = coils.Item(1)
+        line = coil.AxisEntity.Geometry if hasattr(coil.AxisEntity, "Geometry") else coil.AxisEntity
+        line = getattr(line, "Geometry3d", line)
+        profile = coil.Profile
+        entity = profile.Item(1).Item(1).SketchEntity
+        center = entity.CenterSketchPoint.Geometry3d
+        axis = coil.AxisEntity.Geometry3d if hasattr(coil.AxisEntity, "Geometry3d") else line
+        start, end = axis.StartPoint, axis.EndPoint
+        a = (end.X - start.X, end.Y - start.Y, end.Z - start.Z)
+        q = (center.X - start.X, center.Y - start.Y, center.Z - start.Z)
+        cross = (a[1] * q[2] - a[2] * q[1], a[2] * q[0] - a[0] * q[2], a[0] * q[1] - a[1] * q[0])
+        mean = 2 * math.hypot(*cross) / math.hypot(*a) * 10
+        wire = entity.Radius * 20
+        v = {"wire_diameter": wire, "mean_diameter": mean}
+        extent = coil.Extent
+        for key, name in (("pitch", "Pitch"), ("height", "Height"), ("total_coils", "Revolution")):
+            par = getattr(extent, name, None)
+            if par is not None:
+                v[key] = par.Value * (1 if key == "total_coils" else 10)
+        height = v.pop("height", None)
+        if height and v.get("pitch") and not v.get("total_coils"):
+            v["total_coils"] = height / v["pitch"]
+        elif height and v.get("total_coils") and not v.get("pitch"):
+            v["pitch"] = height / v["total_coils"]
+        elif v.get("pitch") and v.get("total_coils"):
+            height = v["pitch"] * v["total_coils"]
+        if height:
+            v["free_length"] = height + wire
+        return v
+
+    def _measure_spring_solid(self, comp) -> dict:
+        """Compression spring without a Coil feature (imported): box and rays along the axis. mm."""
+        if comp.SurfaceBodies.Count != 1:
+            raise ValueError("Neither one coil feature nor one solid body; pass the data in values")
+        solid = comp.SurfaceBodies.Item(1)
+        box, tg = solid.PreciseRangeBox, self.app.TransientGeometry
+        low = [box.MinPoint.X, box.MinPoint.Y, box.MinPoint.Z]
+        size = [box.MaxPoint.X - low[0], box.MaxPoint.Y - low[1], box.MaxPoint.Z - low[2]]
+        k = max(range(3), key=lambda i: size[i])
+        i, j = [n for n in range(3) if n != k]
+        if abs(size[i] - size[j]) > 0.02 * size[i]:
+            raise ValueError("Not a straight coil spring along X, Y or Z; pass the data in values")
+        outer = max(size[i], size[j])
+
+        def wires(radius):
+            """(start, end) of every wire met along the axis at this radius, cm."""
+            at = [0.0, 0.0, 0.0]
+            # Off the axes: a coil usually starts on one, and a ray along its end face reads odd.
+            turn = math.radians(37)
+            at[i] = low[i] + size[i] / 2 + radius * math.cos(turn)
+            at[j] = low[j] + size[j] / 2 + radius * math.sin(turn)
+            at[k] = low[k] - 1
+            direction = tg.CreateUnitVector(*[float(n == k) for n in range(3)])
+            hits = []
+            for _ in range(400):
+                points = solid.FindUsingRay(tg.CreatePoint(*at), direction, 1e-5, FindFirstOnly=False)[1]
+                found = [(p.X, p.Y, p.Z)[k] for p in (points.Item(n) for n in range(1, points.Count + 1))]
+                found = sorted(f for f in found if f > at[k] + 1e-4)
+                if not found:
+                    break
+                hits += found
+                at[k] = found[-1] + 2e-4
+            return list(zip(hits[::2], hits[1::2]))
+        # The wire is widest along the axis at the mean radius.
+        wire = 0.1 * outer
+        for _ in range(12):
+            met = wires((outer - wire) / 2)
+            if len(met) < 2:
+                raise ValueError("No coils met along the axis; pass the data in values")
+            spans = sorted(b - a for a, b in met)
+            wire = spans[len(spans) // 2]
+        steps = [(b[0] + b[1] - a[0] - a[1]) / 2 for a, b in zip(met, met[1:])]
+        pitch = sorted(steps)[len(steps) // 2]
+        if abs(pitch - wire) < 0.02 * wire or not 0.01 < wire / outer < 0.4:
+            raise ValueError("The solid does not read as an open coil spring; pass the data in values")
+        return {"wire_diameter": round(wire * 10, 2), "outer_diameter": round(outer * 10, 2),
+                "pitch": round(pitch * 10, 2), "free_length": round(size[k] * 10, 2)}
+
+    @staticmethod
+    def _flank_angle(comp, r: float, module: float) -> float | None:
+        """Pressure angle from the tooth flanks: Inventor makes them arcs, whose normal at the
+        pitch circle is tangent to the base circle. Standard angle, or None if unclear."""
+        found = []
+        for face in comp.SurfaceBodies.Item(1).Faces:
+            if face.SurfaceType != 5891:
+                continue
+            g = face.Geometry
+            if abs(g.AxisVector.Z) < 0.9999:
+                continue
+            x, y, rho = g.BasePoint.X * 10, g.BasePoint.Y * 10, g.Radius * 10
+            d = math.hypot(x, y)
+            p = face.PointOnFace
+            # A flank arc crosses the pitch circle and lies off the gear axis.
+            if d < 0.1 * r or abs(math.hypot(p.X, p.Y) * 10 - r) > 1.3 * module or not abs(r - rho) < d < r + rho:
+                continue
+            cos_c = (r * r + d * d - rho * rho) / (2 * r * d)
+            base = d * math.sqrt(max(0.0, 1 - cos_c * cos_c)) * r / rho  # distance of the normal from the axis
+            if base < r:
+                found.append(math.degrees(math.acos(base / r)))
+            if len(found) >= 40:
+                break
+        if not found:
+            return None
+        found.sort()
+        middle = found[len(found) // 2]
+        best = min((14.5, 20.0, 25.0, 30.0), key=lambda a: abs(a - middle))
+        return best if abs(best - middle) < 1.0 else None
+
+    def add_data_table(self, kind: str, path: str = "", values: dict | None = None,
+                       x: float = 0, y: float = 0, pitch_circle_view: str = "") -> dict:
+        """Data table of a gear, sprocket, spline or spring: what the views cannot show.
+        Read from the model at path, completed or overruled by values, checked, then drawn."""
+        kind = kind.lower()
+        if kind not in self._DATA_ROWS:
+            raise ValueError(f"kind must be one of {', '.join(self._DATA_ROWS)}")
+        title, spec = self._DATA_ROWS[kind]
+        given = dict(values or {})
+        unknown = [k for k in given if k not in {r[0] for r in spec}]
+        if unknown:
+            raise ValueError(f"Unknown values {unknown}; {kind} takes {', '.join(r[0] for r in spec)}")
+        measured, note = {}, ""
+        if path:
+            doc = next((d for d in (self.app.Documents.Item(i) for i in range(1, self.app.Documents.Count + 1))
+                        if os.path.normcase(d.FullFileName) == os.path.normcase(os.path.normpath(path))), None)
+            opened = doc is None
+            if opened:
+                doc = self.app.Documents.Open(os.path.normpath(path), False)
+            try:
+                measured = self._measure_data(doc.ComponentDefinition, kind)
+            except ValueError as exc:
+                if not given:
+                    raise
+                note = str(exc)
+            finally:
+                if opened:
+                    doc.Close(True)
+        differs = [f"{k}: given {given[k]}, model {measured[k]:g}" for k in given
+                   if isinstance(measured.get(k), (int, float)) and isinstance(given[k], (int, float))
+                   and abs(given[k] - measured[k]) > max(0.05, 0.002 * abs(measured[k]))]
+        data = self._derive_data(kind, {**measured, **given})
+        conflicts = self._data_conflicts(kind, data)
+        if conflicts:
+            raise ValueError(f"{title} not placed, the values contradict each other: {'; '.join(conflicts)}"
+                             + (f". Against the model: {'; '.join(differs)}" if differs else ""))
+        missing = [k for k in self._DATA_NEEDED[kind] if data.get(k) in (None, "")]
+        comma = self._profile_of(self.active_drawing()).get("decimal_marker", "comma") == "comma"
+        rows = []
+        for key, name, unit in spec:
+            value = data.get(key)
+            if value in (None, ""):
+                if key not in missing:
+                    continue
+                text = "TBD"
+            elif isinstance(value, (int, float)):
+                digits = 3 if key in ("module", "chain_pitch") else 2
+                text = f"{value:.{digits}f}".rstrip("0").rstrip(".") if value % 1 else f"{value:.0f}"
+                text = (text.replace(".", ",") if comma else text) + (unit if unit == "°" else f" {unit}" if unit else "")
+            else:
+                text = str(value)
+            rows.append([name, text])
+        placed = self.add_table(["PARAMETER", "VALUE"], rows, x, y, [50, 30], title)
+        circle = self._draw_pitch_circle(pitch_circle_view, data["pitch_diameter"]) \
+            if pitch_circle_view and data.get("pitch_diameter") else ""
+        return {"table": placed, "rows": rows, **({"pitch_circle": circle} if circle else {}), "ask_user_for": missing, "differs_from_model": differs,
+                **({"not_measured": note} if note else {})}
+
+    def _draw_pitch_circle(self, view: str, diameter: float) -> str:
+        """Chain-line pitch circle around the point most tooth arcs of a view share."""
+        v, centers = self._view(view), {}
+        for i in range(1, v.DrawingCurves.Count + 1):
+            try:
+                c = v.DrawingCurves.Item(i).Segments.Item(1).Geometry.Center
+            except Exception:
+                continue  # a line or spline
+            key = (round(c.X, 3), round(c.Y, 3))
+            centers[key] = centers.get(key, 0) + 1
+        if not centers:
+            raise ValueError(f"{view} shows no arcs; name the view that shows the teeth as circles")
+        center = max(centers, key=centers.get)
+        sketch = v.Sketches.Add()
+        sketch.Edit()
+        try:
+            at = sketch.SheetToSketchSpace(self._tg().CreatePoint2d(*center))
+            edge = sketch.SheetToSketchSpace(self._tg().CreatePoint2d(center[0] + diameter / 20 * v.Scale, center[1]))
+            circle = sketch.SketchCircles.AddByCenterRadius(at, math.hypot(edge.X - at.X, edge.Y - at.Y))
+            circle.LineType = 37644  # kChainLineType
+        finally:
+            sketch.ExitEdit()
+        return f"pitch circle Ø{diameter:.2f} in {v.Name}"
+
+    def _data_tables(self, sheet) -> list[tuple]:
+        """(kind, numbers, keys still TBD) of every data table on a sheet, as printed."""
+        out = []
+        for i in range(1, sheet.CustomTables.Count + 1):
+            table = sheet.CustomTables.Item(i)
+            for kind, (title, spec) in self._DATA_ROWS.items():
+                if table.Title.strip().upper() != title:
+                    continue
+                keys, data, tbd = {name.upper(): key for key, name, _ in spec}, {}, []
+                for r in range(1, table.Rows.Count + 1):
+                    key = keys.get(str(table.Rows.Item(r).Item(1).Value).strip().upper())
+                    text = str(table.Rows.Item(r).Item(2).Value)
+                    if key and "TBD" in text.upper():
+                        tbd.append(key)
+                    number = re.match(r"\s*(-?\d+(?:[.,]\d+)?)\s*(?:mm|N/mm|°)?\s*$", text)
+                    if key and number:
+                        data[key] = float(number.group(1).replace(",", "."))
+                out.append((kind, data, tbd))
+        return out
+
+    def _table_conflicts(self, sheet) -> list[str]:
+        """Open and contradicting values in the data tables on a sheet, also hand-edited ones."""
+        out = []
+        for kind, data, tbd in self._data_tables(sheet):
+            title = self._DATA_ROWS[kind][0]
+            out += [f"{title}: {key} is still TBD" for key in tbd]
+            out += [f"{title}: {c}" for c in self._data_conflicts(kind, data)]
+        return out
+
+    _FASTENER_TYPES = [  # searched in this order in the file name
+        (r"(?:ISO|EN|BS|DIN)[ _]*(?:4762|912)\b", "SOCKET HEAD SCREW"),
+        (r"\b(?:4017|4014|931|933)\b|AS 111[01]\b", "HEX HEAD BOLT"),
+        (r"\b(?:7046|7047|10642|7991)\b", "COUNTERSUNK SCREW"),
+        (r"\b(?:7380|7045|7985)\b", "PAN / BUTTON HEAD SCREW"),
+        (r"\b(?:985|10511|7040|10512)\b|lock ?nut|nyloc", "LOCK NUT"),
+        (r"\b(?:4032|934|3692)\b|\bnut\b|\bmur\b|AS 1112\b", "HEX NUT"),
+        (r"\b(?:7089|7090|7091|125|7093)\b|washer", "WASHER"),
+        (r"\b(?:bolt|screw|baut)\b", "BOLT"),
+    ]
+
+    @classmethod
+    def _fastener_of(cls, name: str) -> tuple | None:
+        """("SOCKET HEAD SCREW", "M8 x 25") from a file name, or None for another part."""
+        name = re.sub(r"\(\d+\)$", "", os.path.splitext(name)[0])
+        size = re.search(r"\bM ?(\d+(?:[.,]\d+)?)(?:\s*[xX×]\s*(\d+(?:[.,]\d+)?))?", name)
+        if not size:
+            return None
+        for pattern, kind in cls._FASTENER_TYPES:
+            if re.search(pattern, name, re.IGNORECASE):
+                return kind, f"M{size.group(1)}" + (f" x {size.group(2)}" if size.group(2) else "")
+        return None
+
+    def count_fasteners(self, path: str) -> dict:
+        """{(type, size): count} of an assembly and its subassemblies, by file name.
+        Suppressed fasteners count too: teams suppress them to keep a big assembly fast."""
+        path = os.path.normpath(path)
+        open_docs = [self.app.Documents.Item(i) for i in range(1, self.app.Documents.Count + 1)]
+        doc = next((d for d in open_docs if os.path.normcase(d.FullFileName) == os.path.normcase(path)), None)
+        opened = doc is None
+        if opened:
+            doc = self.app.Documents.Open(path, False)
+        counts, suppressed = {}, 0
+
+        def walk(occurrences):
+            nonlocal suppressed
+            for i in range(1, occurrences.Count + 1):
+                o = occurrences.Item(i)
+                try:
+                    name = os.path.basename(o.ReferencedDocumentDescriptor.FullDocumentName)
+                except Exception:
+                    name = o.Name
+                key = self._fastener_of(name)
+                if key:
+                    counts[key] = counts.get(key, 0) + 1
+                    suppressed += bool(o.Suppressed)
+                elif not o.Suppressed and o.DefinitionDocumentType == 12291:
+                    walk(o.SubOccurrences)
+        try:
+            walk(doc.ComponentDefinition.Occurrences)
+        finally:
+            if opened:
+                doc.Close(True)
+        return {"counts": counts, "suppressed": suppressed}
+
+    def add_fastener_table(self, path: str, x: float = 0, y: float = 0) -> dict:
+        """Fastener table of an installation drawing, read from the assembly. STEP stays TBD:
+        only the team knows the order."""
+        found = self.count_fasteners(path)
+        if not found["counts"]:
+            raise ValueError("No fasteners found by name (standard number or nut/bolt/screw/washer, and an M size)")
+
+        def order(item):
+            (kind, size), _ = item
+            return kind, [float(n.replace(",", ".")) for n in re.findall(r"\d+(?:[.,]\d+)?", size)]
+        rows = [["TBD", kind, size, str(n)] for (kind, size), n in sorted(found["counts"].items(), key=order)]
+        placed = self.add_table(["STEP", "TYPE", "SIZE", "QTY"], rows, x, y, [16, 58, 24, 14], "FASTENERS")
+        return {"table": placed, "rows": rows, "suppressed_in_model": found["suppressed"]}
+
     def add_parts_list(self, view: str, x: float = 0, y: float = 0, level: str = "parts",
                        hide: str = "") -> str:
         """Parts list of the view's assembly. Without x, y it sits on the title block, flush
@@ -4140,6 +5335,19 @@ class InventorConnection:
                  for i in range(1, rows.Count + 1) if rows.Item(i).Visible]
         warn = f"; overlaps view {', '.join(clashes)}" if clashes else ""
         return f"Parts list {self._fmt_rect(r)}, {len(items)} items: {'; '.join(items)}{warn}"
+
+    @staticmethod
+    def _point_on_curve(curve) -> tuple:
+        """A point (sheet cm) on a drawing curve. Closed curves (an ellipse of a washer seen in
+        an iso view) have no StartPoint, so take the middle of the parameter range."""
+        start = curve.StartPoint
+        if start is not None:
+            return start.X, start.Y
+        ev = curve.Evaluator2D
+        lo, hi = ev.GetParamExtents()[-2:]
+        pts = ev.GetPointAtParam([(lo + hi) / 2], [0.0, 0.0])
+        xy = next(p for p in pts if isinstance(p, (tuple, list)) and len(p) == 2)
+        return xy[0], xy[1]
 
     def add_balloons(self, view: str, gap: float = 12) -> str:
         """One balloon per parts list item visible in the view, in a row above or below it.
@@ -4217,7 +5425,7 @@ class InventorConnection:
                         break
                 if choice:
                     break
-            curve, foot = choice or fallback or (curves[0], (curves[0].StartPoint.X, curves[0].StartPoint.Y))
+            curve, foot = choice or fallback or (curves[0], self._point_on_curve(curves[0]))
             targets.append((occ, curve, foot[0] * 10, foot[1] * 10))
         if not targets:
             raise ValueError(f"No components visible in view {view}")

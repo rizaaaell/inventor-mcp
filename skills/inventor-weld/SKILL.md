@@ -1,6 +1,6 @@
 ---
 name: inventor-weld
-description: Build welded assemblies (weldments) in Inventor through the inventor-mcp server and draw them - create a weldment, place and constrain plates and tubes, add cosmetic welds, and put ISO 2553 welding symbols (fillet, butt, plug, spot ...) on the drawing with the assembled views, parts list and balloons. Use whenever the user asks for a weldment, las, pengelasan, welded frame, rangka las, weld symbol, simbol las, fillet weld, butt weld, or a drawing of a welded part, and whenever the mcp__inventor__ weld tools (create_weldment, add_cosmetic_weld, add_weld_symbol) are involved.
+description: Build welded assemblies (weldments) in Inventor through the inventor-mcp server and draw them - create a weldment, place and constrain plates and tubes, add cosmetic welds, and put ISO 2553 welding symbols (fillet, butt, plug, spot ...) on the drawing with the assembled views, parts list and balloons. Use whenever the user asks for a weldment, las, pengelasan, welded frame, rangka las, chassis, sasis, tubular frame, roll hoop, tube flat pattern, weld symbol, simbol las, fillet weld, butt weld, or a drawing of a welded part, and whenever the mcp__inventor__ weld tools (create_weldment, add_cosmetic_weld, add_weld_symbol) are involved.
 ---
 
 # Weldments through MCP
@@ -97,6 +97,55 @@ set_title_block(...); list_views(); export_sheet_png(...); save_document(...); e
   joint line, not at a face far from it.
 - `list_views()` problems empty, PNG checked: symbols clear of dimensions and balloons.
 - MATERIAL states itself: one material for all plates, a statement if they differ.
+
+## Tubular frames (chassis)
+
+Pattern of the Arjuna frame set (cost report supplement): one or more assembly sheets, then
+one sheet per tube. The drawings confirm the cost report, so every tube, bend, end cut and
+weld in it must be found here with the same number.
+
+**Ask before drawing which pieces make one part.** Teams split a tube in CAD to make modelling
+easier (a roll hoop as ten Frame Generator members) although it is bent from one length. The
+model does not say so. List the pieces you think belong together and ask, for example "Main
+Hoop 24060 = these 10 members, one bent tube?". Signs of one tube: same section, ends meet
+square and tangent, no cope between them. Then `merge_components(...)` makes them one part.
+Never merge or split on a guess; an unanswered case goes into the report as a question.
+
+Work on a copy of the frame with its project file (.ipj); the members resolve through it.
+
+| Sheet | Content |
+|---|---|
+| Assembly stage | side view, front view to its right (third angle), iso; overall length, width, height (`add_overall_dimensions`); balloons and parts list; numbered weld symbols; weld table; notes "ALL WELD USE GTAW" |
+| Straight tube | iso with leader note "Ø25,4 x 1,6", flat pattern with circumference, overall length and length along the seam |
+| Bent tube | front and side view with overall sizes, true length of each straight, true bend angles, bend radius to the centerline, developed length for the raw material |
+
+- **Welds**: `add_weld_symbol(..., all_around=True, tail="1")` with only the number in the
+  tail and the length in a table: `add_table('["No","Length of Weld"]', '[["2","117"],["1","117"]]')`.
+  The number order runs upwards because the heading is at the bottom. The length is the edge
+  loop of the coped end on the outside of the tube. It is in mm; the cost report uses cm
+  (117 = 11,70 cm). Point the arrow in a view where the joint is visible.
+- **Straight tubes**: `create_tube_flat_pattern(tube, copy)`, then
+  `add_base_view(copy, ..., flat_pattern=True)`. It is the flat pattern a person makes from the
+  tube itself. Do not build an unrolled part by hand. The tool slits the copy first: `Unfold`
+  on a closed coped tube gives scraps of the end cuts without any error.
+- **Notches (copes) carry no dimensions and no note.** Judges do not need them: the flat
+  pattern with circumference, overall and seam length is enough. Only when the user asks for
+  a cutting template for the workshop: `create_drawing()`, then
+  `add_notch_templates(flat copy, "24290", "LOWER END", "HOOP END")`, saved as a separate
+  file. Find out from the model which end is left and right in the flat pattern; a left tube
+  often runs the other way than the right one. Measure the check line in the exported PDF.
+- **Trimming a tube changes the overall sizes.** `add_overall_dimensions` does not follow the
+  model: call it again after a model change (it replaces the old ones), then run `audit_drawing`.
+- A tube that should mirror its partner but does not: compare all tubes at that joint, not
+  only the one drawn. Trimming one alone can leave a gap to the others.
+- **Bends out of the view plane**: an angle between tube axes that both slant is only a
+  projection in the front and side views (155,8° and 145,3° for a real 139°).
+  `create_turned_copy(part, copy, eye, up)` with eye = cross product of the two axes shows the
+  true angle and length; draw its front view and title it, e.g. "VIEW SQUARE TO LOWER BEND".
+- Frames take one decimal (`decimals=1`).
+- Compare left and right tubes. A pair that should mirror but has different end cuts is a
+  question for the user (unfinished trimming in the model, or intended).
+- Compare each weld length and tube size with the cost report and report differences.
 
 ## Pitfalls
 

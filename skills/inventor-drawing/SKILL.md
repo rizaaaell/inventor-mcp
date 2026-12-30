@@ -24,6 +24,8 @@ ask in one message for whatever is still missing and only the user can know:
 - **function: how the part is mounted (which holes, faces or edges), what mates with it and
   what must line up.** Datums, fits and GD&T follow from this and the model does not show it,
   so always ask unless the user or an assembly already tells you;
+- **what counts as one part**: CAD may split a part to make modelling easier (a hoop drawn as
+  ten tube pieces). Name the pieces you would join and let the user confirm;
 - title block: part number, revision, who made and who checked it.
 
 Do not hold up the views and sizes while waiting. What stays unanswered is printed as "TBD",
@@ -204,6 +206,10 @@ standard (Content Center) parts get no drawing. An assembly or weldment drawing 
 controls that only exist after joining (e.g. runout of a welded flange face to the shaft
 axis) with datums on the assembly view.
 
+Overall sizes that end on a bend, curve or coped tube: `add_overall_dimensions(view)`.
+`add_dimension` picks arc centres or corners there. `corners=True` measures between curve
+ends. Tubular frames: see "Tubular frames" in the `inventor-weld` skill.
+
 ### Composite and freeform parts
 
 A laminate is defined by its layup as much as by its shape. The drawing must stand on its
@@ -254,6 +260,64 @@ Freeform geometry breaks some drawing tools:
 - `sectionView.SectionDepth = 0.1` (cm) shows only the cut, without the curved part behind.
 - A part modelled in another orientation: `AddBaseView` with view orientation 10763
   (arbitrary) and the camera of an existing view.
+
+### Gears, sprockets, splines and springs
+
+Teeth and coils are bought or cut by their data, not by dimensions on the flanks. The sheet
+needs few views, the ordinary dimensions of the blank (bore, hub, lengths, holes) and a data
+table:
+
+- `add_data_table(kind, path, values, pitch_circle_view="VIEW1")` reads the model, prints the
+  table and draws the pitch circle. A part with teeth and a splined bore gets two tables; the
+  second stands on the first.
+- It reads Design Accelerator gears, rings of roller seats (sprocket), spline arcs, Coil
+  features and straight springs imported as a solid. Anything else goes in `values`.
+- The model cannot tell: chain designation (520), roller diameter, spline standard, spring end
+  type, hand and rate, material when it says Generic. Ask for them; `ask_user_for` lists what the
+  table prints as TBD.
+- Values that contradict each other are refused. Do not get past that by leaving one out; tell
+  the user which two disagree and ask. The rules, also for checking old drawings:
+  gear pitch Ø = module x teeth; sprocket pitch Ø = chain pitch / sin(180°/teeth);
+  spring inner Ø = outer Ø - 2 x wire; gap = pitch - wire; a pitch circle inside tip and root.
+- Mating parts share data: both gears of a pair have one module and pressure angle, shaft and
+  hub one spline (teeth, major, minor). Compare their tables.
+- Views: teeth seen as circles plus one section through the bore. Choose the side that shows pins
+  and hubs as the front. A spring needs one side view and an isometric; its sizes stay in the
+  table and are not dimensioned again.
+- Pins or holes a few degrees off the axes (often half a tooth) give slanted dimensions that look
+  like mistakes. Place the view with `add_base_view(..., rotate=a)`. Then the section passes through
+  their centres and the sizes are level.
+- An `aligned` size between a flat and an arc can come out at its own wrong slant (2,99 for 3).
+  Take such a size in the section.
+- `add_centerlines` keeps only full circles on toothed parts. Point `add_dimension` at the edge of
+  a hole or pin, and read the value back: a tooth flank is an arc too.
+
+### Bought parts, line diagrams, installation drawings
+
+What Rizal decided for the Arjuna cost drawings:
+
+- **Line drawing (brake, cooling)**: two A2 sheets in one file, as Arjuna drew it.
+  Sheet 1: shaded isometric of the lines with the assemblies they connect, a label on each,
+  a detail for what is hidden. Lines and assemblies often come from different CAD versions:
+  in a copy, put every assembly with its fitting on the end of its line.
+  Sheet 2: `add_line_diagram`, a box per destination with a shaded picture, straight lines,
+  cut lengths (solid volume / section area of the line part, "±20"). A judge asked which
+  parts every destination consists of: give each box its own `parts` table **beside it**, not
+  one big table elsewhere. Fill what the model gives, "TBD" for the rest, and ask. Tables only on
+  this sheet, not on the isometric one. Leave tyres and rims out of the pictures (suppress them
+  in the copy); look at all six orientations once on a scratch sheet before choosing.
+- **Installation drawing**: components and fastener tables as placeholders. `add_fastener_table`
+  counts fasteners by file name, suppressed ones included; the user fills in the steps.
+- **Bought part**: no drawing. The manufacturer's datasheet goes into the supplement as it
+  is; ask the user for the PDF.
+- **3D-printed part**: an ordinary part drawing, no table of print settings. Pockets are
+  dimensioned like every other feature: a row of widths and ribs, height, depth, corner
+  radius, and the radius where the edge follows a bearing seat.
+- **SHEET field**: counted per part number (decided for this year, as ISO 7200 does). It counts
+  by itself over the sheets of one .idw, so keep one part number per file: a one-sheet part
+  reads 1/1, a two-sheet one 1/2 and 2/2. Last year's supplements mostly counted through a
+  whole main assembly (A2300: 1/119 to 119/119); do not copy that.
+- **Wiring harness**: not drawn through this server.
 
 ### Title block
 

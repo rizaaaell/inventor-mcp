@@ -620,7 +620,7 @@ def add_base_view(model_path: str, x: float, y: float, scale: float = 1.0,
                   orientation: str = "front", style: str = "visible",
                   design_view: str = "", positional: str = "",
                   spin: float = 0, spin_axis: str = "Z", weldment_state: str = "",
-                  flat_pattern: bool = False) -> str:
+                  flat_pattern: bool = False, rotate: float = 0) -> str:
     """Place the first view of a part or assembly file, centered at (x, y) on the sheet.
     A view that would leave the border or overlap the title block or another view is
     removed again and an error says why.
@@ -639,11 +639,13 @@ def add_base_view(model_path: str, x: float, y: float, scale: float = 1.0,
               bolts on one line; spin 30 about the flange axis separates them.
         weldment_state: for a weldment: assembly, preparations, welds (default for a
               weldment, shows the welds) or machining.
+        rotate: turn the finished view on the sheet, degrees counterclockwise: 90 lays a
+          long part down; a few degrees level pins or holes that stand off the axes.
         flat_pattern: True draws the unfolded blank of a sheet metal part (the flat pattern
               is made if the part has none). Follow with add_bend_notes.
     """
     return inv.add_base_view(model_path, x, y, scale, orientation, style, design_view, positional,
-                             spin, spin_axis, weldment_state, flat_pattern)
+                             spin, spin_axis, weldment_state, flat_pattern, rotate)
 
 
 @mcp.tool()
@@ -704,17 +706,19 @@ def retrieve_dimensions(view: str) -> str:
 
 
 @mcp.tool()
-def add_centerlines(view: str) -> str:
+def add_centerlines(view: str, circles_only: bool = False) -> str:
     """Automatic centerlines and center marks for holes, cylinders, revolved features
-    and circular patterns in a view."""
-    return inv.add_centerlines(view)
+    and circular patterns in a view. Where teeth or splines would give dozens, only those
+    on full circles stay; circles_only=True does the same for rounded pocket corners."""
+    return inv.add_centerlines(view, circles_only)
 
 
 @mcp.tool()
 def add_dimension(view: str, kind: str, x1: float, y1: float,
                   x2: float | None = None, y2: float | None = None,
                   text_x: float = 0, text_y: float = 0, prefix: str = "",
-                  vertex_x: float = 0, vertex_y: float = 0, suffix: str = "") -> str:
+                  vertex_x: float = 0, vertex_y: float = 0, suffix: str = "",
+                  corners: bool = False, decimals: int = -1) -> str:
     """Add one dimension to a view. Points are model mm from the view center; each picks
     the nearest visible curve.
 
@@ -740,9 +744,13 @@ def add_dimension(view: str, kind: str, x1: float, y1: float,
 " starts a new line. A hole pattern is one diameter
                 dimension: prefix "4x ", suffix " THRU
 ON PCD 76, EQ SP".
+        corners: True measures a horizontal, vertical or aligned size between the curve ends
+                (corners, tips of a coped tube) nearest the two points, not between the curves.
+        decimals: most decimals to show. -1 shows what the value needs, up to 2; use 1 on
+                welded frames, where 0,01 mm means nothing.
     """
     return inv.add_dimension(view, kind, x1, y1, x2, y2, text_x, text_y, prefix, vertex_x, vertex_y,
-                             suffix)
+                             suffix, corners, decimals)
 
 
 @mcp.tool()
@@ -751,6 +759,165 @@ def add_bend_notes(view: str) -> str:
     radius, e.g. "UP 90° R2", along the line. The view must come from
     add_base_view(..., flat_pattern=True)."""
     return inv.add_bend_notes(view)
+
+
+@mcp.tool()
+def add_overall_dimensions(view: str, sides: str = "bottom,right", gap: float = 12,
+                           decimals: int = 1) -> str:
+    """Overall width and height of a view, measured at its outermost points, also when these
+    lie on a bend, a curved outline or a coped tube end where add_dimension would pick an arc
+    centre or a corner.
+
+    Args:
+        view: view name.
+        sides: "bottom" or "top" for the width, "left" or "right" for the height.
+        gap: mm from the outline to the dimension line.
+        decimals: decimals shown.
+    
+    The dimensions do not follow a changed model; call again to replace those on the same sides.
+    """
+    return inv.add_overall_dimensions(view, sides, gap, decimals)
+
+
+@mcp.tool()
+def add_notch_templates(flat_path: str, part: str, left_end: str, right_end: str) -> str:
+    """Workshop sheet for notching a tube by hand: both ends of its flat pattern at 1:1 to
+    print, wrap around the tube and cut along. Needs an empty A3 drawing (create_drawing).
+    Adds a 100 mm check line, a center line to line up both ends, the distance between the
+    templates and the steps. The printed side faces out.
+
+    Args:
+        flat_path: the copy made by create_tube_flat_pattern.
+        part: part number printed on both templates.
+        left_end, right_end: which tube end is on the left and right of the flat pattern,
+            e.g. "HOOP END", "LOWER END". Compare with the model, do not guess.
+    """
+    return inv.add_notch_templates(flat_path, part, left_end, right_end)
+
+
+@mcp.tool()
+def create_turned_copy(model_path: str, save_path: str, eye: str, up: str) -> str:
+    """Assembly (.iam) with the model turned so a slanted plane faces the front view and
+    shows its true angles and lengths, e.g. the bend plane of a roll hoop leg. Draw it with
+    add_base_view(save_path, ..., "front") beside the normal views.
+
+    Args:
+        model_path: saved .ipt or .iam.
+        save_path: .iam to write.
+        eye: "x,y,z" in the model, square to the plane, pointing at the viewer (for a bend:
+             the cross product of the two straight axes).
+        up: "x,y,z" in the model that points up the sheet.
+    """
+    return inv.create_turned_copy(model_path, save_path, [float(c) for c in eye.split(",")],
+                                  [float(c) for c in up.split(",")])
+
+
+@mcp.tool()
+def merge_components(assembly_path: str, occurrences: str, save_path: str,
+                     part_number: str = "", description: str = "") -> str:
+    """One part (.ipt) from several components of an assembly, kept in their assembled place.
+    For a tube that is modelled in pieces (straights and bends of a roll hoop) but bent from
+    one length. Ask the user which pieces belong to the part; the model does not say.
+
+    Args:
+        assembly_path: saved .iam.
+        occurrences: JSON list of component names as in the browser.
+        save_path: .ipt to write (must not exist).
+        part_number, description: iProperties for the parts list.
+    """
+    return inv.merge_components(assembly_path, json.loads(occurrences), save_path, part_number, description)
+
+
+@mcp.tool()
+def create_tube_flat_pattern(model_path: str, save_path: str, seam: float | None = None) -> str:
+    """Flat pattern of a straight round tube with coped ends, made in a sheet metal copy: the
+    wrap-around cutting template and the view a tube drawing dimensions (circumference,
+    overall length, length along the seam). The tube file is not changed. Draw it with
+    add_base_view(save_path, ..., flat_pattern=True). Not for bent tubes or tubes with holes.
+
+    Args:
+        model_path: saved .ipt of the tube, e.g. a Frame Generator member.
+        save_path: .ipt for the sheet metal copy.
+        seam: degrees around the tube where it is opened; default its shortest line.
+    """
+    return inv.create_tube_flat_pattern(model_path, save_path, seam)
+
+
+@mcp.tool()
+def add_table(headers: str, rows: str, x: float = 0, y: float = 0, widths: str = "",
+              title: str = "") -> str:
+    """Table of plain texts on the active sheet, e.g. the weld list of a frame.
+
+    Args:
+        headers: JSON list, e.g. ["No", "Length of Weld"].
+        rows: JSON list of rows, e.g. [["1", "117"], ["2", "98,4"]].
+        x, y: top right corner, sheet mm. Leave both 0 to stand it on the parts list or
+              title block against the right border.
+        widths: JSON list of column widths in mm (default 25 each).
+        title: heading of the table, none if empty.
+    """
+    return inv.add_table(json.loads(headers), json.loads(rows), x, y,
+                         json.loads(widths) if widths else None, title)
+
+
+@mcp.tool()
+def add_data_table(kind: str, path: str = "", values: str = "", x: float = 0, y: float = 0,
+                   pitch_circle_view: str = "") -> str:
+    """Data table for what views cannot show: gear teeth, sprocket, spline or spring.
+
+    Reads the model (Design Accelerator gear, ring of roller seats, spline arcs, Coil feature),
+    adds values, refuses values that contradict each other, and prints TBD for needed data that
+    neither gives: ask the user for everything in ask_user_for.
+
+    Args:
+        kind: "gear", "sprocket", "spline" or "spring".
+        path: .ipt to read; empty to use values only.
+        values: JSON, e.g. {"chain": "520", "roller_diameter": 10.16}. Numbers in mm and degrees.
+                gear: teeth, module, pressure_angle, helix_angle, pitch_diameter, tip_diameter,
+                root_diameter, face_width, mating_teeth, center_distance.
+                sprocket: teeth, chain, chain_pitch, roller_diameter, pitch_diameter,
+                tip_diameter, root_diameter.
+                spline: teeth, standard, module, pressure_angle, major_diameter, minor_diameter, length.
+                spring: wire_diameter, outer_diameter, inner_diameter, mean_diameter, pitch, gap,
+                free_length, active_coils, total_coils, end_type, hand, rate.
+        x, y: top right corner, sheet mm; both 0 stands it on the parts list or title block.
+        pitch_circle_view: gear or sprocket view that shows the teeth; draws the pitch circle there.
+    """
+    return json.dumps(inv.add_data_table(kind, path, json.loads(values) if values else None, x, y, pitch_circle_view),
+                      ensure_ascii=False)
+
+
+@mcp.tool()
+def add_line_diagram(blocks: str, lines: str, tolerance: str = "", style: str = "shaded") -> str:
+    """Line diagram (P&ID) of brake, coolant or air lines on the active sheet: a box per
+    destination with a picture of its assembly, straight lines, cut lengths.
+
+    Args:
+        blocks: JSON list of {"id", "label", "x", "y", "w", "h"} (center and size, sheet mm),
+            optional "path" (model shown in the box, fitted by itself), "orientation" (default
+            top), "rotate", "label_side" (bottom, top, right), "parts" ([[part, part number,
+            quantity], ...]: what the destination consists of, as a table beside its box),
+            "table_side" (right, left, bottom), "table_widths".
+        lines: JSON list of {"from", "to", "length"}, optional "at" (y of a horizontal or x of
+            a vertical line), "offset" (length text from the line, mm), "along" (0..1).
+        tolerance: printed after every length, e.g. "±20".
+        style: of the pictures: shaded (colours of the model), visible (black lines).
+    """
+    return json.dumps(inv.add_line_diagram(json.loads(blocks), json.loads(lines), tolerance, style), ensure_ascii=False)
+
+
+@mcp.tool()
+def add_fastener_table(path: str, x: float = 0, y: float = 0) -> str:
+    """Table of all fasteners of an assembly (type, size, quantity) for an installation drawing.
+
+    Counts by file name through all subassemblies, suppressed fasteners included. The STEP
+    column is TBD for the user to fill in.
+
+    Args:
+        path: .iam to read; it may differ from the assembly shown on the sheet.
+        x, y: top right corner, sheet mm; both 0 stands it on the parts list or title block.
+    """
+    return json.dumps(inv.add_fastener_table(path, x, y), ensure_ascii=False)
 
 
 @mcp.tool()
